@@ -285,7 +285,7 @@ object SyncEngine {
                 id = id,
                 label = folder.label().ifEmpty { id },
                 path = folder.path(),
-                isSelective = folder.isSelective,
+                isSelective = folder.selective(),
                 isPhotoFolder = isPhotoFolder,
                 // A photo folder's "path" is its layout settings, not a place.
                 isInAppStorage = isPhotoFolder ||
@@ -618,7 +618,7 @@ object SyncEngine {
         withContext(engineDispatcher) {
             val running = client ?: error("engine is not running")
             val folder = running.folderWithID(folderId) ?: error("no folder $folderId")
-            if (!folder.isSelective) return@withContext
+            if (!folder.selective()) return@withContext
 
             var failure: Exception? = null
             repeat(SELECT_ATTEMPTS) { attempt ->
@@ -668,7 +668,7 @@ object SyncEngine {
                 isDirectory = e.isDirectory,
                 size = e.size(),
                 isLocallyPresent = e.isLocallyPresent,
-                isExplicitlySelected = e.isExplicitlySelected,
+                isExplicitlySelected = e.explicitlySelected(),
                 isSelected = e.isSelected,
                 isConflictCopy = e.isConflictCopy,
                 modifiedAt = e.modifiedMillis(),
@@ -732,7 +732,7 @@ object SyncEngine {
                                 isDirectory = e.isDirectory,
                                 size = e.size(),
                                 isLocallyPresent = e.isLocallyPresent,
-                                isExplicitlySelected = e.isExplicitlySelected,
+                                isExplicitlySelected = e.explicitlySelected(),
                                 isSelected = e.isSelected,
                                 isConflictCopy = e.isConflictCopy,
                                 modifiedAt = e.modifiedMillis(),
@@ -899,6 +899,12 @@ object SyncEngine {
             scope.launch { refreshState() }
         }
 
+        // New in SushitrainCore v2.8. The screens poll for their own data, so
+        // a finished scan only needs the same refresh as any other event.
+        override fun onFolderScanFinished(folderID: String?) {
+            scope.launch { refreshState() }
+        }
+
         override fun onDeviceDiscovered(deviceID: String?, addresses: ListOfStrings?) {
             val id = deviceID ?: return
             Log.i(TAG, "discovered device $id")
@@ -949,6 +955,25 @@ internal fun List<String>.toListOfStrings(): ListOfStrings =
  */
 class ExistingIgnoresException(val path: String) :
     IllegalStateException("$path has an .stignore that on-demand would replace")
+
+/**
+ * Whether the folder is on-demand. Since SushitrainCore v2.8 the engine reports
+ * why it could not tell (an unreadable .stignore, a folder that is gone)
+ * instead of answering false. False is still the answer here, as before, so
+ * one bad folder does not empty the whole folder list; the reason is logged.
+ */
+private fun ch.steigis.dinghy.binding.sushitrain.Folder.selective(): Boolean =
+    runCatching { isSelective }.getOrElse {
+        Log.w("SyncEngine", "could not tell whether $folderID is on-demand", it)
+        false
+    }
+
+/** As [selective], for an entry pinned on its own. */
+private fun Entry.explicitlySelected(): Boolean =
+    runCatching { isExplicitlySelected }.getOrElse {
+        Log.w("SyncEngine", "could not read the selection of ${path()}", it)
+        false
+    }
 
 /** Whether [path] is [root] or somewhere below it, both taken as absolute paths. */
 private const val IGNORE_RESTORE_WAIT_MILLIS = 10 * 60 * 1000L
