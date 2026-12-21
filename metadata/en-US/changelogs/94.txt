@@ -1,0 +1,6 @@
+Folders in your own storage, folder offers, and local network access.
+
+* Sync a directory of your choosing in place, such as Documents, instead of keeping the files in Dinghy's own storage: choose it with the system picker or type its path; "All files access" (or on GrapheneOS Storage Scopes) is asked for before the folder is added
+* A directory you chose is never deleted by Dinghy: removing the folder only stops syncing it. An existing .stignore is kept
+* A folder one of your devices offers now appears under "Offered by your devices" and as a notification. Adding it shares it back with the device that offered it
+* Android 17: Dinghy asks for the local network permission, so devices on the same Wi-Fi are reached directly
