@@ -1,6 +1,7 @@
 package ch.steigis.dinghy.ui
 
 import android.Manifest
+import android.app.Activity
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
@@ -13,9 +14,9 @@ import android.os.PowerManager
 import android.provider.Settings as AndroidSettings
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
-import androidx.activity.enableEdgeToEdge
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -45,7 +46,10 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveableStateHolder
@@ -59,6 +63,9 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import ch.steigis.dinghy.R
 import ch.steigis.dinghy.binding.core.Core
@@ -68,8 +75,22 @@ import ch.steigis.dinghy.service.SyncService
 import ch.steigis.dinghy.settings.Settings
 
 class MainActivity : ComponentActivity() {
+    /**
+     * A folder offer to open, from a tapped notification. Held here rather
+     * than read from the intent in the composition so that a tap while the app
+     * is already open ([onNewIntent]) reaches it too.
+     */
+    private var offeredFolder by mutableStateOf<String?>(null)
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        intent.getStringExtra(EXTRA_OFFERED_FOLDER)?.let { offeredFolder = it }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        // Not on a re-creation: the tap was handled the first time round.
+        if (savedInstanceState == null) offeredFolder = intent.getStringExtra(EXTRA_OFFERED_FOLDER)
 
         // Opening the app resumes syncing unless it was explicitly stopped.
         // Without this the node would only ever run after a manual tap, which
@@ -87,10 +108,18 @@ class MainActivity : ComponentActivity() {
         setContent {
             DinghyTheme {
                 Surface(modifier = Modifier.fillMaxSize()) {
-                    DinghyApp()
+                    DinghyApp(
+                        offeredFolder = offeredFolder,
+                        onOfferOpened = { offeredFolder = null },
+                    )
                 }
             }
         }
+    }
+
+    companion object {
+        /** A folder ID offered by a peer, to open the add-folder screen for. */
+        const val EXTRA_OFFERED_FOLDER = "ch.steigis.dinghy.OFFERED_FOLDER"
     }
 }
 
@@ -116,13 +145,14 @@ private sealed interface Detail {
     data class Device(val deviceId: String, val label: String) : Detail
     data object ThisDevice : Detail
     data object AddDevice : Detail
-    data object AddFolder : Detail
+    /** [folderId] is filled in when adding a folder a peer offered. */
+    data class AddFolder(val folderId: String = "") : Detail
     data class FolderSettings(val folderId: String, val label: String) : Detail
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun DinghyApp() {
+private fun DinghyApp(offeredFolder: String?, onOfferOpened: () -> Unit) {
     val context = LocalContext.current
     var tab by remember { mutableStateOf(Tab.Devices) }
     var stack by remember { mutableStateOf<List<Detail>>(emptyList()) }
@@ -138,6 +168,15 @@ private fun DinghyApp() {
 
     BackHandler(enabled = stack.isNotEmpty()) { stack = stack.dropLast(1) }
 
+    // A tapped offer notification: on top of the folder list, so that Back
+    // lands where the new folder will be.
+    LaunchedEffect(offeredFolder) {
+        val id = offeredFolder ?: return@LaunchedEffect
+        tab = Tab.Folders
+        stack = listOf(Detail.AddFolder(id))
+        onOfferOpened()
+    }
+
     Scaffold(
         topBar = {
             TopAppBar(
@@ -150,7 +189,7 @@ private fun DinghyApp() {
                                 is Detail.Device -> detail.label
                                 Detail.ThisDevice -> stringResource(R.string.label_this_device)
                                 Detail.AddDevice -> stringResource(R.string.label_add_device)
-                                Detail.AddFolder -> stringResource(R.string.action_add_folder_button)
+                                is Detail.AddFolder -> stringResource(R.string.action_add_folder_button)
                                 is Detail.FolderSettings -> detail.label
                                 null -> stringResource(tab.labelRes)
                             },
@@ -272,8 +311,9 @@ private fun DinghyApp() {
 
             Detail.ThisDevice -> ThisDeviceScreen(innerPadding)
 
-            Detail.AddFolder -> AddFolderScreen(
+            is Detail.AddFolder -> AddFolderScreen(
                 contentPadding = innerPadding,
+                initialFolderId = detail.folderId,
                 onAdded = { stack = stack.dropLast(1) },
             )
 
@@ -322,7 +362,8 @@ private fun DinghyApp() {
                     Tab.Folders -> FoldersScreen(
                         contentPadding = innerPadding,
                         onOpenFolder = openFolder,
-                        onAddFolder = { stack = stack + Detail.AddFolder },
+                        onAddFolder = { stack = stack + Detail.AddFolder() },
+                        onAcceptOffer = { stack = stack + Detail.AddFolder(it) },
                     )
                 // No folderId: the tab searches every folder. The app bar's
                 // Search action inside a folder narrows it to that one.
@@ -415,7 +456,8 @@ internal fun statusLine(state: EngineState): String = when (state) {
 }
 
 /**
- * The three conditions that silently stop background syncing. Each is checked
+ * The conditions that silently stop background syncing, or keep it off the
+ * local network. Each is checked
  * rather than assumed, because on GrapheneOS network access in particular is a
  * revocable per-app permission.
  */
@@ -439,6 +481,8 @@ internal fun SetupWarnings() {
             onClick = { notificationsLauncher.launch(Manifest.permission.POST_NOTIFICATIONS) },
         )
     }
+
+    LocalNetworkWarning()
 
     val power = context.getSystemService(PowerManager::class.java)
     if (!power.isIgnoringBatteryOptimizations(context.packageName)) {
@@ -475,6 +519,65 @@ internal fun SetupWarnings() {
         )
     }
 }
+
+/**
+ * Android 17's local network permission. Without it the node cannot reach a
+ * peer at a private address, so devices on the same Wi-Fi either go through a
+ * relay or, with relays off, are never reached at all. Asked for here, at
+ * runtime, because declaring it in the manifest is not enough.
+ */
+@Composable
+private fun LocalNetworkWarning() {
+    if (Build.VERSION.SDK_INT < ANDROID_17) return
+    val context = LocalContext.current
+    // Re-read on every resume: the permission can be granted or revoked in
+    // the system settings while the app is in the background.
+    var checks by remember { mutableIntStateOf(0) }
+    val lifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) checks++
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+    val granted = remember(checks) {
+        context.checkSelfPermission(ACCESS_LOCAL_NETWORK) == PackageManager.PERMISSION_GRANTED
+    }
+    // Once the dialog has been declined for good, asking again does nothing
+    // visible, so the button goes to the app's settings page instead.
+    var useSettings by remember { mutableStateOf(false) }
+    val launcher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission(),
+    ) { ok ->
+        checks++
+        val activity = context as? Activity
+        useSettings = !ok && activity?.shouldShowRequestPermissionRationale(ACCESS_LOCAL_NETWORK) == false
+    }
+    if (granted) return
+
+    WarningCard(
+        title = stringResource(R.string.warn_local_network_title),
+        body = stringResource(R.string.warn_local_network_body),
+        action = stringResource(R.string.warn_local_network_action),
+        onClick = {
+            if (useSettings) {
+                context.startActivity(
+                    Intent(
+                        AndroidSettings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                        Uri.fromParts("package", context.packageName, null),
+                    ),
+                )
+            } else {
+                launcher.launch(ACCESS_LOCAL_NETWORK)
+            }
+        },
+    )
+}
+
+/** Not in the SDK this compiles against (36), so spelled out. */
+private const val ANDROID_17 = 37
+private const val ACCESS_LOCAL_NETWORK = "android.permission.ACCESS_LOCAL_NETWORK"
 
 @Composable
 private fun WarningCard(title: String, body: String, action: String, onClick: () -> Unit) {

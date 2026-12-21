@@ -3,6 +3,9 @@
     <string name="app_name">Dinghy</string>
 
     <string name="channel_sync">Sync status</string>
+    <string name="channel_offers">Folder offers</string>
+    <string name="offer_notification_title">%1$s wants to share a folder</string>
+    <string name="offer_notification_text">Folder ID \u201c%1$s\u201d. Tap to add it.</string>
     <string name="status_stopped">Stopped</string>
     <string name="status_loading">Opening database…</string>
     <string name="status_starting">Starting…</string>
@@ -61,6 +64,10 @@
     <string name="action_cancel">Cancel</string>
     <string name="remove_device_title">Remove this device?</string>
     <string name="label_synced_folders">Synced folders</string>
+    <string name="label_folder_offers">Offered by your devices</string>
+    <string name="offer_from">From %1$s</string>
+    <string name="offer_exists_here">From %1$s \u00b7 tap to share the folder you have</string>
+    <string name="offer_encrypted">From %1$s \u00b7 offered encrypted, which Dinghy does not support</string>
     <string name="label_shared_with">Shared with</string>
     <string name="folders_empty">No folders yet. Add one with the same ID as on your other device.</string>
     <string name="shares_no_devices">No devices yet. Add one on the Devices tab first.</string>
@@ -74,6 +81,16 @@
     <string name="hint_folder_id">Folder ID</string>
     <string name="hint_folder_id_help">Must match the folder ID on your other device.</string>
     <string name="folder_on_demand_title">On-demand</string>
+    <string name="folder_location_title">Use a folder on this device</string>
+    <string name="folder_location_help">Sync an existing folder in place, such as Documents, instead of keeping the files in Dinghy\'s own storage. Files already in it are sent to your other devices.</string>
+    <string name="hint_folder_location">Folder path</string>
+    <string name="action_choose_location">Choose folder\u2026</string>
+    <string name="action_grant_storage_access">Grant access</string>
+    <string name="folder_location_not_local">That folder is not on this device\'s storage. Choose one on the internal storage or an SD card.</string>
+    <string name="folder_location_needs_access">Dinghy needs access to this folder. Allow \u201cAll files access\u201d, or on GrapheneOS turn on Storage Scopes and add this folder to them. Then come back and add the folder.</string>
+    <string name="folder_location_denied">Dinghy cannot write to %1$s. With Storage Scopes, add this folder (or one above it) to Dinghy\'s scopes. Folders under Android/data belong to other apps and cannot be synced.</string>
+    <string name="folder_location_summary">Files are in %1$s</string>
+    <string name="remove_folder_own_location">The files in %1$s stay where they are.</string>
     <string name="folder_on_demand_help">Receive the file list without downloading anything</string>
     <string name="action_add_folder">Add folder\u2026</string>
     <string name="action_add_folder_button">Add folder</string>
@@ -113,6 +130,9 @@
     <string name="error_invalid_id">That is not a valid device ID</string>
     <string name="added_device">Added %1$s</string>
 
+    <string name="warn_local_network_title">No access to the local network</string>
+    <string name="warn_local_network_body">Dinghy cannot connect to your devices on the same network directly. They will only be reached through relays, if at all.</string>
+    <string name="warn_local_network_action">Allow</string>
     <string name="warn_battery_title">Battery optimization is on</string>
     <string name="warn_battery_body">Android will stop syncing in the background. Allow Dinghy to run unrestricted.</string>
     <string name="warn_battery_action">Allow</string>

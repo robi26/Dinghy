@@ -77,6 +77,54 @@ The consequences of that are what the implementation is careful about:
 Videos are not included: the filesystem interface hands a file over as one byte
 array, which is fine for a photo and not for a video.
 
+## Folder offers
+
+When a device shares a folder with the phone, Dinghy lists it under "Offered
+by your devices" on the Folders tab and posts a notification (channel "Folder
+offers", once per offer). Tapping either opens the add-folder screen with the
+folder ID filled in. Adding the folder also shares it back with the devices
+that offered it, without which it would never receive anything. An offer for
+a folder that already exists here is accepted by tapping it, which only shares
+it. The engine passes on the folder ID but not its name, and offers cannot be
+declined from Dinghy. Encrypted offers (from a device that marked this phone
+untrusted) are listed but cannot be accepted.
+
+## Folders in your own storage
+
+By default a folder lives in Dinghy's own storage,
+`Android/data/ch.steigis.dinghy/files/<folder-id>`, which needs no permission
+and goes away when the app is uninstalled. "Use a folder on this device" on the
+add-folder screen syncs a directory of your choosing in place instead, such as
+`Documents`: pick it with the system folder picker or type its path.
+
+Syncthing works on file paths, and a folder picked in the system picker only
+grants access through the documents API, so the picker is used to choose the
+place and nothing else. What lets the engine in is one of:
+
+- **All files access** (`MANAGE_EXTERNAL_STORAGE`), asked for only when such a
+  folder is added. It covers all of shared storage.
+- **GrapheneOS Storage Scopes**, as the narrower alternative: on Dinghy's
+  storage permission page, turn on Storage Scopes and add the directories it may
+  sync. Add a directory to the scopes *before* adding it in Dinghy. A scoped app
+  can still create files in `Documents/` and `Download/` and sees only those,
+  so a directory there that is not in the scopes would pass the access check
+  and sync without the files other apps put in it. Dinghy cannot tell the two
+  apart.
+- `WRITE_EXTERNAL_STORAGE` on Android 10 and older.
+
+Before adding the folder, Dinghy checks that it can create, rename and delete a
+file in the directory. Other things to know:
+
+- A directory you chose is never deleted from Dinghy. Removing the folder
+  only stops syncing it.
+- A new folder in a directory you chose starts as full sync, since on-demand
+  would ignore every file already in it. An `.stignore` already in the
+  directory (from Syncthing elsewhere, say) is kept for full sync. The engine
+  overwrites it when it adds a folder, so Dinghy writes it back, and holds the
+  folder's first share until a scan has run with it.
+- Folders cannot overlap: a directory inside or above another synced folder is
+  refused.
+
 ## Building
 
 Everything installs project-locally under `toolchains/`; nothing is installed
