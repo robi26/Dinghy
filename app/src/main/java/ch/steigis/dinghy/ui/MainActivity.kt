@@ -73,6 +73,8 @@ import ch.steigis.dinghy.engine.EngineState
 import ch.steigis.dinghy.engine.SyncEngine
 import ch.steigis.dinghy.service.SyncService
 import ch.steigis.dinghy.settings.Settings
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.withTimeoutOrNull
 
 class MainActivity : ComponentActivity() {
     /**
@@ -169,12 +171,23 @@ private fun DinghyApp(offeredFolder: String?, onOfferOpened: () -> Unit) {
     BackHandler(enabled = stack.isNotEmpty()) { stack = stack.dropLast(1) }
 
     // A tapped offer notification: on top of the folder list, so that Back
-    // lands where the new folder will be.
+    // lands where the new folder will be. A folder that exists here already
+    // only needs sharing back, as the offer's row on the Folders tab does;
+    // adding it again would fail. Telling the two apart needs the engine,
+    // which a tap on a cold start can arrive before.
     LaunchedEffect(offeredFolder) {
         val id = offeredFolder ?: return@LaunchedEffect
-        tab = Tab.Folders
-        stack = listOf(Detail.AddFolder(id))
         onOfferOpened()
+        tab = Tab.Folders
+        val running = withTimeoutOrNull(ENGINE_WAIT_MILLIS) {
+            SyncEngine.state.first { it is EngineState.Running }
+        } != null
+        if (running && SyncEngine.folders().any { it.id == id }) {
+            SyncEngine.shareWithOfferingDevices(id)
+            stack = emptyList()
+        } else {
+            stack = listOf(Detail.AddFolder(id))
+        }
     }
 
     Scaffold(
@@ -574,6 +587,9 @@ private fun LocalNetworkWarning() {
         },
     )
 }
+
+/** How long a tapped offer waits for the engine before opening the add screen anyway. */
+private const val ENGINE_WAIT_MILLIS = 15_000L
 
 /** Not in the SDK this compiles against (36), so spelled out. */
 private const val ANDROID_17 = 37

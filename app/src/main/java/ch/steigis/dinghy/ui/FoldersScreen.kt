@@ -46,6 +46,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import ch.steigis.dinghy.R
 import ch.steigis.dinghy.engine.DeviceInfo
 import ch.steigis.dinghy.engine.EngineState
+import ch.steigis.dinghy.engine.ExistingIgnoresException
 import ch.steigis.dinghy.engine.FolderInfo
 import ch.steigis.dinghy.engine.FolderOffer
 import ch.steigis.dinghy.engine.SyncEngine
@@ -140,12 +141,12 @@ private fun OfferRow(offer: FolderOffer, onAcceptOffer: (String) -> Unit) {
             offer.existsHere -> stringResource(R.string.offer_exists_here, names)
             else -> stringResource(R.string.offer_from, names)
         },
-        onClick = {
-            when {
-                offer.isEncrypted -> Unit
-                offer.existsHere -> SyncEngine.shareWithOfferingDevices(offer.folderId)
-                else -> onAcceptOffer(offer.folderId)
-            }
+        // An encrypted offer cannot be accepted, so its row does not pretend
+        // to be tappable; the subtitle says why.
+        onClick = when {
+            offer.isEncrypted -> null
+            offer.existsHere -> { -> SyncEngine.shareWithOfferingDevices(offer.folderId) }
+            else -> { -> onAcceptOffer(offer.folderId) }
         },
         trailing = { if (!offer.isEncrypted && !offer.existsHere) RowChevron() },
     )
@@ -200,11 +201,16 @@ fun AddFolderScreen(
         scope.launch {
             if (path != null) {
                 val access = withContext(Dispatchers.IO) { FolderAccess.check(context, path) }
-                needsStorageAccess = access != FolderAccess.Result.OK
+                // Only a permission problem is fixed on the settings screen.
+                needsStorageAccess = access == FolderAccess.Result.NEEDS_PERMISSION ||
+                    access == FolderAccess.Result.DENIED
                 if (access != FolderAccess.Result.OK) {
                     message = when (access) {
                         FolderAccess.Result.NEEDS_PERMISSION ->
                             resources.getString(R.string.folder_location_needs_access)
+
+                        FolderAccess.Result.MISSING ->
+                            resources.getString(R.string.folder_location_missing, path)
 
                         else -> resources.getString(R.string.folder_location_denied, path)
                     }
@@ -221,6 +227,8 @@ fun AddFolderScreen(
                 // Back to the list the folder is now in.
                 onAdded()
                 null
+            } catch (e: ExistingIgnoresException) {
+                resources.getString(R.string.folder_location_has_ignores, e.path)
             } catch (t: Throwable) {
                 t.message ?: t.javaClass.simpleName
             }

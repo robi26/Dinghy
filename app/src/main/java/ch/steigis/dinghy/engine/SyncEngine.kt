@@ -169,8 +169,9 @@ object SyncEngine {
             // Stop is best-effort; the process may be going away regardless.
             Log.w(TAG, "error while stopping engine", t)
         }
-        _offers.value = emptyList()
+        // In this order for the same reason as in refreshState().
         _state.value = EngineState.Stopped
+        _offers.value = emptyList()
     }
 
     /**
@@ -294,13 +295,11 @@ object SyncEngine {
         path: String? = null,
     ) = withContext(engineDispatcher) {
         val running = client ?: error("engine is not running")
-        if (path == null) {
-            running.addFolder(folderId, "", onDemand, false)
-            refreshState()
-            return@withContext
-        }
-
-        val root = File(path).canonicalPath
+        // Where the engine will put it, for the overlap check: a folder in
+        // the app's storage can still land inside a directory the user chose
+        // to sync, if that directory contains the app's storage.
+        val root = (path?.let(::File) ?: File(appFilesPath ?: error("engine is not running"), folderId))
+            .canonicalPath
         // Two folders over the same files would each see the other's
         // downloads as local changes and send them back and forth.
         running.folders().toList().forEach { otherId ->
@@ -312,14 +311,23 @@ object SyncEngine {
             }
         }
 
+        if (path == null) {
+            running.addFolder(folderId, "", onDemand, false)
+            refreshState()
+            return@withContext
+        }
+
         // The engine writes a fresh .stignore into every folder it adds. A
         // directory that was synced before (by Syncthing elsewhere, say) may
         // hold one that keeps files out of the sync, and losing it would
-        // start sending them. A selective folder has to own its .stignore,
-        // so only a full-sync one gets it back.
+        // start sending them. A full-sync folder gets it back. A selective
+        // folder has to own its .stignore, and the engine keeps only some
+        // kinds of pattern when it makes one, so an on-demand folder over an
+        // existing .stignore is refused rather than quietly losing the file.
         val previousIgnores = File(root, ".stignore").takeIf { it.isFile }
             ?.let { runCatching { it.readLines() }.getOrNull() }
             ?.takeIf { lines -> lines.any { it.isNotBlank() } }
+        if (previousIgnores != null && onDemand) throw ExistingIgnoresException(root)
 
         running.addFolder(folderId, root, onDemand, false)
         if (previousIgnores != null && !onDemand) {
@@ -804,6 +812,11 @@ object SyncEngine {
 
     private fun refreshState() {
         val running = client ?: return
+        // Offers before the state: whoever waits for Running (the offer
+        // notifications) must not see it paired with an empty list that only
+        // means "not read yet", which would read as every offer withdrawn.
+        runCatching { _offers.value = readOffers(running) }
+            .onFailure { Log.w(TAG, "could not read folder offers", it) }
         try {
             val ownId = running.deviceID()
             // Syncthing's device list always contains the local device, so it
@@ -820,8 +833,6 @@ object SyncEngine {
         } catch (t: Throwable) {
             Log.w(TAG, "could not read engine state", t)
         }
-        runCatching { _offers.value = readOffers(running) }
-            .onFailure { Log.w(TAG, "could not read folder offers", it) }
     }
 
     private fun readOffers(running: Client): List<FolderOffer> =
@@ -912,6 +923,13 @@ data class FileChange(
 
 internal fun List<String>.toListOfStrings(): ListOfStrings =
     ListOfStrings().also { out -> forEach(out::append) }
+
+/**
+ * An on-demand folder was asked for over a directory that has an .stignore
+ * of its own, which making it on-demand would replace.
+ */
+class ExistingIgnoresException(val path: String) :
+    IllegalStateException("$path has an .stignore that on-demand would replace")
 
 /** Whether [path] is [root] or somewhere below it, both taken as absolute paths. */
 private const val IGNORE_RESTORE_WAIT_MILLIS = 10 * 60 * 1000L

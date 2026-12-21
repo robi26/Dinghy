@@ -33,8 +33,15 @@ import java.io.IOException
 object FolderAccess {
 
     enum class Result {
-        /** The directory exists, or could be made, and files can be written to it. */
+        /** The directory exists and files can be written to it. */
         OK,
+
+        /**
+         * There is no directory at the path. Not created here: the picker
+         * only returns directories that exist, so a missing one is a typing
+         * mistake, which would otherwise become a new, empty synced folder.
+         */
+        MISSING,
 
         /** The storage permission is missing: ask for it, then check again. */
         NEEDS_PERMISSION,
@@ -47,8 +54,8 @@ object FolderAccess {
     }
 
     /**
-     * Tries the directory the way the engine will use it: create it if it is
-     * missing, list it, and write, rename and delete a file in it.
+     * Tries the directory the way the engine will use it: list it, and
+     * write, rename and delete a file in it.
      *
      * The permission comes first, and on its own it is not trusted. Without
      * it, Android still lets any app create files in Documents/ or Download/
@@ -65,8 +72,9 @@ object FolderAccess {
     fun check(context: Context, path: String): Result {
         if (!hasBroadAccess(context)) return Result.NEEDS_PERMISSION
         val dir = File(path)
+        if (!dir.isDirectory) return Result.MISSING
         val works = try {
-            (dir.isDirectory || dir.mkdirs()) && dir.list() != null && probe(dir)
+            dir.list() != null && probe(dir)
         } catch (_: IOException) {
             false
         } catch (_: SecurityException) {

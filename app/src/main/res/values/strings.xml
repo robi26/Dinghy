@@ -6,6 +6,7 @@
     <string name="channel_offers">Folder offers</string>
     <string name="offer_notification_title">%1$s wants to share a folder</string>
     <string name="offer_notification_text">Folder ID \u201c%1$s\u201d. Tap to add it.</string>
+    <string name="offer_notification_text_share">Folder ID \u201c%1$s\u201d, which is already on this device. Tap to share it.</string>
     <string name="status_stopped">Stopped</string>
     <string name="status_loading">Opening database…</string>
     <string name="status_starting">Starting…</string>
@@ -89,6 +90,8 @@
     <string name="folder_location_not_local">That folder is not on this device\'s storage. Choose one on the internal storage or an SD card.</string>
     <string name="folder_location_needs_access">Dinghy needs access to this folder. Allow \u201cAll files access\u201d, or on GrapheneOS turn on Storage Scopes and add this folder to them. Then come back and add the folder.</string>
     <string name="folder_location_denied">Dinghy cannot write to %1$s. With Storage Scopes, add this folder (or one above it) to Dinghy\'s scopes. Folders under Android/data belong to other apps and cannot be synced.</string>
+    <string name="folder_location_missing">There is no folder at %1$s. Check the path, or create the folder first.</string>
+    <string name="folder_location_has_ignores">%1$s has an .stignore of its own, which on-demand would replace. Add it as full sync to keep it, or move the .stignore away first.</string>
     <string name="folder_location_summary">Files are in %1$s</string>
     <string name="remove_folder_own_location">The files in %1$s stay where they are.</string>
     <string name="folder_on_demand_help">Receive the file list without downloading anything</string>

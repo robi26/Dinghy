@@ -117,13 +117,17 @@ file in the directory. Other things to know:
 
 - A directory you chose is never deleted from Dinghy. Removing the folder
   only stops syncing it.
+- The directory has to exist. A typed path that does not is refused rather
+  than created, so a typo does not become a new, empty synced folder.
 - A new folder in a directory you chose starts as full sync, since on-demand
   would ignore every file already in it. An `.stignore` already in the
   directory (from Syncthing elsewhere, say) is kept for full sync. The engine
   overwrites it when it adds a folder, so Dinghy writes it back, and holds the
-  folder's first share until a scan has run with it.
+  folder's first share until a scan has run with it. On-demand would have to
+  replace it, so on-demand over an existing `.stignore` is refused.
 - Folders cannot overlap: a directory inside or above another synced folder is
-  refused.
+  refused, and so is a folder in Dinghy's own storage once a directory around
+  that storage is synced.
 
 ## Building
 

@@ -28,6 +28,13 @@ class OfferNotifier(context: Context) {
     private val manager = this.context.getSystemService(NotificationManager::class.java)
     private val settings = Settings(this.context)
 
+    /**
+     * Offers seen since this notifier was created. Only one of these can be
+     * withdrawn: an offer announced in an earlier run and not reported yet
+     * in this one may just not have been heard from its peer again.
+     */
+    private val seenThisRun = mutableSetOf<String>()
+
     fun createChannel() {
         val channel = NotificationChannel(
             CHANNEL_ID,
@@ -45,7 +52,10 @@ class OfferNotifier(context: Context) {
         val notified = settings.notifiedOffers
 
         // Accepted, or withdrawn by the peer: the notification is stale.
-        (notified - current.keys).forEach { manager.cancel(it, NOTIFICATION_ID) }
+        val gone = seenThisRun - current.keys
+        gone.forEach { manager.cancel(it, NOTIFICATION_ID) }
+        seenThisRun -= gone
+        seenThisRun += current.keys
 
         // An encrypted offer cannot be accepted here, so it is not announced;
         // the Folders tab still lists it with the reason.
@@ -54,7 +64,7 @@ class OfferNotifier(context: Context) {
 
         // Fresh offers count as announced even if notifications are off: once
         // they are turned on, a backlog of old offers would all go off at once.
-        settings.notifiedOffers = (notified intersect current.keys) + fresh.map { it.folderId }
+        settings.notifiedOffers = (notified - gone) + fresh.map { it.folderId }
     }
 
     private fun post(offer: FolderOffer) {
@@ -70,7 +80,12 @@ class OfferNotifier(context: Context) {
         val notification = NotificationCompat.Builder(context, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_dinghy_mono)
             .setContentTitle(context.getString(R.string.offer_notification_title, names))
-            .setContentText(context.getString(R.string.offer_notification_text, offer.folderId))
+            .setContentText(
+                context.getString(
+                    if (offer.existsHere) R.string.offer_notification_text_share else R.string.offer_notification_text,
+                    offer.folderId,
+                ),
+            )
             .setContentIntent(open)
             .setAutoCancel(true)
             .setCategory(NotificationCompat.CATEGORY_RECOMMENDATION)
