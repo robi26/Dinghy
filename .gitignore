@@ -21,3 +21,7 @@ keystore.properties
 
 # Staged release artifacts
 /dist/
+
+# IDE and Gradle files generated per machine
+/.idea/
+/gradle/gradle-daemon-jvm.properties
