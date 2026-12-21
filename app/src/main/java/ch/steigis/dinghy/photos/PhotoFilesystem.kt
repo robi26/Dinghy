@@ -537,7 +537,13 @@ private class PhotoLibrary(private val context: Context) {
 
     private fun photoUri(id: Long, original: Boolean): Uri {
         val uri = ContentUris.withAppendedId(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, id)
-        return if (original) MediaStore.setRequireOriginal(uri) else uri
+        // [original] is only ever true from Android 10 on, where the call
+        // exists; checked here as well so this does not depend on the caller.
+        return if (original && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            MediaStore.setRequireOriginal(uri)
+        } else {
+            uri
+        }
     }
 
     /**
