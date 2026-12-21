@@ -1,6 +1,7 @@
 package ch.steigis.dinghy.engine
 
 import android.content.Context
+import android.os.SystemClock
 import android.util.Log
 import ch.steigis.dinghy.binding.core.Core
 import ch.steigis.dinghy.binding.sushitrain.Change
@@ -121,6 +122,8 @@ object SyncEngine {
             return@withContext
         }
 
+        // The client being created, for the cleanup if starting it fails.
+        var created: Client? = null
         try {
             val configDir = File(context.filesDir, "config").apply { mkdirs() }
             // Folder data lives in external files: user-visible through the
@@ -138,36 +141,85 @@ object SyncEngine {
             // an unregistered filesystem type is a folder that cannot start.
             registerPhotoFilesystem(context)
 
-            val created = Sushitrain.newClient(configDir.absolutePath, filesDir.absolutePath, false)
+            val newClient = Sushitrain.newClient(configDir.absolutePath, filesDir.absolutePath, false)
                 ?: error("SushitrainCore returned no client")
-            starting = created
-            created.delegate = Delegate()
+            created = newClient
+            newClient.delegate = Delegate()
             // false: keep delta indexes. Resetting forces a full reindex with
             // every peer and is only for recovery.
-            created.load(false)
+            newClient.load(false)
 
             _state.value = EngineState.Starting
-            created.start()
+            newClient.start()
             // start() constructs the streaming server but does not bind it;
             // without this, every on-demand URL points at a closed port.
-            created.server?.listen()
-            client = created
-            starting = null
-            Log.i(TAG, "engine started as ${created.shortDeviceID()}")
+            newClient.server?.listen()
+            client = newClient
+            Log.i(TAG, "engine started as ${newClient.shortDeviceID()}")
             refreshState()
         } catch (t: Throwable) {
             Log.e(TAG, "engine failed to start", t)
             client = null
-            // A load that failed after taking the instance lock would keep the
-            // next attempt in this process from ever starting.
-            starting?.let(::releaseLock)
-            starting = null
+            created?.let(::abandon)
             _state.value = EngineState.Failed(t.message ?: t.javaClass.simpleName)
         }
     }
 
-    /** The client [start] is creating, until it runs or has failed. */
-    private var starting: Client? = null
+    /**
+     * Cleans up after a [start] that failed, so the next attempt in this
+     * process can start: a lock left taken would refuse it, and an engine left
+     * running would sync twice beside the next one.
+     *
+     * The client has a streaming server once start() got as far as Syncthing's
+     * own start. If that then failed, Syncthing has already stopped itself and
+     * closed its database, and Stop() only ends the client's event listener;
+     * if it succeeded and listen() failed, Syncthing is running and Stop()
+     * shuts it down. Without a server Stop() must not be called: a client that
+     * failed in load() has no app, and one whose server could not be created
+     * (only if generating a random key failed) has an app that never started,
+     * and stopping either panics in Go, taking the process down. Its lock is
+     * still released; in the second case its database stays open until the
+     * process ends, which the next load() opens again beside it.
+     */
+    private fun abandon(failed: Client) {
+        if (failed.server != null) {
+            runCatching { failed.stop() }
+                .onFailure { Log.w(TAG, "error while stopping the engine that failed to start", it) }
+        }
+        releaseLock(failed)
+    }
+
+    /**
+     * Whether the folder is on-demand. Since SushitrainCore v2.8 the engine
+     * reports why it could not tell (an unreadable .stignore, a folder that is
+     * gone) instead of answering false. False is still the answer here, as
+     * before, so one bad folder does not empty the whole folder list; the
+     * reason is logged.
+     */
+    private fun ch.steigis.dinghy.binding.sushitrain.Folder.selective(): Boolean =
+        runCatching { isSelective }.getOrElse {
+            Log.w(TAG, "could not tell whether $folderID is on-demand", it)
+            false
+        }
+
+    /**
+     * As [selective], for an entry pinned on its own. This runs once per entry
+     * of a listing or search, and a folder whose ignores cannot be read fails
+     * for every one of them, so the failure is logged at most once a minute.
+     */
+    private fun Entry.explicitlySelected(): Boolean =
+        runCatching { isExplicitlySelected }.getOrElse {
+            val now = SystemClock.elapsedRealtime()
+            if (now - selectionWarnedAt >= SELECTION_WARNING_INTERVAL_MILLIS) {
+                selectionWarnedAt = now
+                Log.w(TAG, "could not read which files are pinned; not logged again for a minute", it)
+            }
+            false
+        }
+
+    // Not exact under concurrent listings, which costs at most an extra line.
+    @Volatile
+    private var selectionWarnedAt = Long.MIN_VALUE / 2
 
     private fun releaseLock(stopped: Client) {
         runCatching { Core.releaseLock(stopped) }
@@ -956,27 +1008,9 @@ internal fun List<String>.toListOfStrings(): ListOfStrings =
 class ExistingIgnoresException(val path: String) :
     IllegalStateException("$path has an .stignore that on-demand would replace")
 
-/**
- * Whether the folder is on-demand. Since SushitrainCore v2.8 the engine reports
- * why it could not tell (an unreadable .stignore, a folder that is gone)
- * instead of answering false. False is still the answer here, as before, so
- * one bad folder does not empty the whole folder list; the reason is logged.
- */
-private fun ch.steigis.dinghy.binding.sushitrain.Folder.selective(): Boolean =
-    runCatching { isSelective }.getOrElse {
-        Log.w("SyncEngine", "could not tell whether $folderID is on-demand", it)
-        false
-    }
-
-/** As [selective], for an entry pinned on its own. */
-private fun Entry.explicitlySelected(): Boolean =
-    runCatching { isExplicitlySelected }.getOrElse {
-        Log.w("SyncEngine", "could not read the selection of ${path()}", it)
-        false
-    }
-
 /** Whether [path] is [root] or somewhere below it, both taken as absolute paths. */
 private const val IGNORE_RESTORE_WAIT_MILLIS = 10 * 60 * 1000L
+private const val SELECTION_WARNING_INTERVAL_MILLIS = 60_000L
 private const val SCAN_START_GRACE_MILLIS = 5_000L
 
 internal fun isSameOrInside(path: String, root: String): Boolean {

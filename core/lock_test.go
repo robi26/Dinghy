@@ -57,3 +57,40 @@ func TestReleaseLockUnlocks(t *testing.T) {
 	}
 	next.Unlock()
 }
+
+// The path that broke, with real clients: Load takes the lock, a second client
+// in the same process cannot load while it is held, and after ReleaseLock it
+// can. This also fails if Load ever stops assigning the field ReleaseLock
+// reaches, which TestAppLockField alone would not notice.
+//
+// Start and Stop are left out: Start brings up Syncthing's listeners and
+// discovery, and Stop does not touch the lock (that is the bug), so the lock
+// is in the same state with or without them.
+func TestReleaseLockLetsTheNextClientLoad(t *testing.T) {
+	config, files := t.TempDir(), t.TempDir()
+
+	first := sushitrain.NewClient(config, files, false)
+	if err := first.Load(false); err != nil {
+		t.Fatalf("first Load: %v", err)
+	}
+	lock, err := appLock(first)
+	if err != nil || lock == nil || !lock.Locked() {
+		t.Fatalf("Load did not leave its lock in appLock: lock=%v err=%v", lock, err)
+	}
+
+	blocked := sushitrain.NewClient(config, files, false)
+	if err := blocked.Load(false); err == nil {
+		t.Fatal("a second client loaded while the first held the lock; the test proves nothing")
+	}
+
+	if err := ReleaseLock(first); err != nil {
+		t.Fatalf("ReleaseLock: %v", err)
+	}
+	next := sushitrain.NewClient(config, files, false)
+	if err := next.Load(false); err != nil {
+		t.Fatalf("Load after ReleaseLock: %v", err)
+	}
+	if err := ReleaseLock(next); err != nil {
+		t.Fatalf("ReleaseLock of the next client: %v", err)
+	}
+}
