@@ -2,6 +2,7 @@ package ch.steigis.dinghy.engine
 
 import android.content.Context
 import android.util.Log
+import ch.steigis.dinghy.binding.core.Core
 import ch.steigis.dinghy.binding.sushitrain.Change
 import ch.steigis.dinghy.binding.sushitrain.Client
 import ch.steigis.dinghy.binding.sushitrain.ClientDelegate
@@ -139,6 +140,7 @@ object SyncEngine {
 
             val created = Sushitrain.newClient(configDir.absolutePath, filesDir.absolutePath, false)
                 ?: error("SushitrainCore returned no client")
+            starting = created
             created.delegate = Delegate()
             // false: keep delta indexes. Resetting forces a full reindex with
             // every peer and is only for recovery.
@@ -150,13 +152,26 @@ object SyncEngine {
             // without this, every on-demand URL points at a closed port.
             created.server?.listen()
             client = created
+            starting = null
             Log.i(TAG, "engine started as ${created.shortDeviceID()}")
             refreshState()
         } catch (t: Throwable) {
             Log.e(TAG, "engine failed to start", t)
             client = null
+            // A load that failed after taking the instance lock would keep the
+            // next attempt in this process from ever starting.
+            starting?.let(::releaseLock)
+            starting = null
             _state.value = EngineState.Failed(t.message ?: t.javaClass.simpleName)
         }
+    }
+
+    /** The client [start] is creating, until it runs or has failed. */
+    private var starting: Client? = null
+
+    private fun releaseLock(stopped: Client) {
+        runCatching { Core.releaseLock(stopped) }
+            .onFailure { Log.w(TAG, "could not release the engine's instance lock", it) }
     }
 
     suspend fun stop() = withContext(engineDispatcher) {
@@ -169,6 +184,10 @@ object SyncEngine {
             // Stop is best-effort; the process may be going away regardless.
             Log.w(TAG, "error while stopping engine", t)
         }
+        // Stop() keeps the instance lock, and the process outlives the engine:
+        // without this, Start after Stop failed with "it appears it is already
+        // running" until the process was killed.
+        releaseLock(running)
         // In this order for the same reason as in refreshState().
         _state.value = EngineState.Stopped
         _offers.value = emptyList()
