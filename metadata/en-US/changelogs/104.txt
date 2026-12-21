@@ -1,0 +1,5 @@
+Start again after Stop, and Syncthing 2.1.7.
+
+* Fixed: after Stop, Start syncing failed with "it appears it is already running" until the app was closed
+* Syncthing 2.1.7 and SushitrainCore v2.8.87, with fixes for search hanging on many results, downloads that could not be cancelled while waiting to retry, and cleaning up on-demand folders
+* A failed start no longer leaves the engine half running, so trying again works
