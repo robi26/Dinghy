@@ -40,6 +40,17 @@ class SyncService : LifecycleService() {
     override fun onCreate() {
         super.onCreate()
         createNotificationChannel()
+        offerNotifier.createChannel()
+
+        // Only while running: the offers read empty when the engine stops,
+        // which is not every offer having been accepted.
+        lifecycleScope.launch {
+            combine(SyncEngine.state, SyncEngine.offers) { state, offers -> state to offers }
+                .filter { (state, _) -> state is EngineState.Running }
+                .map { (_, offers) -> offers }
+                .distinctUntilChanged()
+                .collectLatest { offerNotifier.update(it) }
+        }
 
         lifecycleScope.launch {
             SyncEngine.state.collectLatest { state ->
@@ -122,6 +133,8 @@ class SyncService : LifecycleService() {
 
     /** Without this, peers on the same Wi-Fi are never discovered. */
     private val discoveryLock by lazy { DiscoveryLock(this) }
+
+    private val offerNotifier by lazy { OfferNotifier(this) }
 
     private val notificationManager by lazy { getSystemService(NotificationManager::class.java) }
 

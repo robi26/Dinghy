@@ -12,6 +12,11 @@ data class FolderInfo(
      * no path that anything else can write to.
      */
     val isPhotoFolder: Boolean = false,
+    /**
+     * The folder lives in Dinghy's own storage rather than in a directory the
+     * user chose. Only such a folder's files are Dinghy's to delete.
+     */
+    val isInAppStorage: Boolean = true,
     val isPaused: Boolean,
     val connectedPeers: Int,
     /** Everything the folder knows about, downloaded or not. */
@@ -98,3 +103,21 @@ data class EntryInfo(
     /** Listed in the index but not stored locally -- the on-demand case. */
     val isRemoteOnly: Boolean get() = !isDirectory && !isLocallyPresent
 }
+
+/**
+ * A folder one or more peers share with this device that is not synced here
+ * yet: Syncthing's "wants to share folder". Either there is no folder with
+ * this ID, or there is one that is not shared with the offering devices.
+ */
+data class FolderOffer(
+    val folderId: String,
+    /** The offering devices' IDs and names, in that order. */
+    val offeredBy: List<Pair<String, String>>,
+    /** A folder with this ID exists here; accepting only shares it. */
+    val existsHere: Boolean,
+    /**
+     * Offered as an encrypted folder: the peer marked this device untrusted.
+     * Dinghy has no receive-encrypted folders, so it cannot be accepted.
+     */
+    val isEncrypted: Boolean,
+)

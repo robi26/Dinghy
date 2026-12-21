@@ -35,6 +35,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalResources
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
@@ -45,11 +46,16 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import ch.steigis.dinghy.R
 import ch.steigis.dinghy.engine.DeviceInfo
 import ch.steigis.dinghy.engine.EngineState
+import ch.steigis.dinghy.engine.ExistingIgnoresException
 import ch.steigis.dinghy.engine.FolderInfo
+import ch.steigis.dinghy.engine.FolderOffer
 import ch.steigis.dinghy.engine.SyncEngine
 import ch.steigis.dinghy.photos.hasFullLibraryAccess
+import ch.steigis.dinghy.storage.FolderAccess
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 /**
  * The folder list, built from the same parts as the device list.
@@ -68,9 +74,11 @@ fun FoldersScreen(
     contentPadding: PaddingValues,
     onOpenFolder: (FolderInfo) -> Unit,
     onAddFolder: () -> Unit,
+    onAcceptOffer: (folderId: String) -> Unit,
 ) {
     val state by SyncEngine.state.collectAsStateWithLifecycle()
     val running = state is EngineState.Running
+    val offers by SyncEngine.offers.collectAsStateWithLifecycle()
     var folders by remember { mutableStateOf<List<FolderInfo>>(emptyList()) }
 
     LaunchedEffect(state) {
@@ -81,6 +89,17 @@ fun FoldersScreen(
     }
 
     TabColumn(contentPadding) {
+        // First, because nothing syncs until they are answered.
+        if (running && offers.isNotEmpty()) {
+            SectionLabel(stringResource(R.string.label_folder_offers))
+            Card(modifier = Modifier.fillMaxWidth()) {
+                offers.forEachIndexed { index, offer ->
+                    if (index > 0) HorizontalDivider()
+                    OfferRow(offer, onAcceptOffer)
+                }
+            }
+        }
+
         SectionLabel(stringResource(R.string.label_synced_folders))
         Card(modifier = Modifier.fillMaxWidth()) {
             if (folders.isEmpty()) {
@@ -104,6 +123,33 @@ fun FoldersScreen(
             onClick = onAddFolder,
         )
     }
+}
+
+/**
+ * One offered folder. Accepting a new one goes through the add-folder screen,
+ * because where it goes and whether it is on-demand are still to be chosen;
+ * a folder that exists here already only needs sharing, which needs no screen.
+ */
+@Composable
+private fun OfferRow(offer: FolderOffer, onAcceptOffer: (String) -> Unit) {
+    val names = offer.offeredBy.joinToString { it.second }
+    NavigationRow(
+        iconRes = R.drawable.ic_folder,
+        title = offer.folderId,
+        subtitle = when {
+            offer.isEncrypted -> stringResource(R.string.offer_encrypted, names)
+            offer.existsHere -> stringResource(R.string.offer_exists_here, names)
+            else -> stringResource(R.string.offer_from, names)
+        },
+        // An encrypted offer cannot be accepted, so its row does not pretend
+        // to be tappable; the subtitle says why.
+        onClick = when {
+            offer.isEncrypted -> null
+            offer.existsHere -> { -> SyncEngine.shareWithOfferingDevices(offer.folderId) }
+            else -> { -> onAcceptOffer(offer.folderId) }
+        },
+        trailing = { if (!offer.isEncrypted && !offer.existsHere) RowChevron() },
+    )
 }
 
 /** The one line under a folder's name: how it syncs, and how little it stores. */
@@ -131,26 +177,94 @@ private fun FolderInfo.summary(): String = buildString {
 
 /** Adding a folder, on a screen of its own rather than under the list. */
 @Composable
-fun AddFolderScreen(contentPadding: PaddingValues, onAdded: () -> Unit) {
-    var folderId by remember { mutableStateOf("") }
+fun AddFolderScreen(
+    contentPadding: PaddingValues,
+    onAdded: () -> Unit,
+    initialFolderId: String = "",
+) {
+    var folderId by remember(initialFolderId) { mutableStateOf(initialFolderId) }
     var onDemand by remember { mutableStateOf(true) }
     var photos by remember { mutableStateOf(false) }
+    // Off: the folder goes in Dinghy's own storage, under its ID.
+    var ownLocation by remember { mutableStateOf(false) }
+    var location by remember { mutableStateOf("") }
+    // The last try found no access to [location]: the button asks for it.
+    var needsStorageAccess by remember { mutableStateOf(false) }
     var message by remember { mutableStateOf<String?>(null) }
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
+    val resources = LocalResources.current
 
     fun add() {
         val id = folderId.trim()
+        val path = location.trim().takeIf { ownLocation && !photos }
         scope.launch {
+            if (path != null) {
+                val access = withContext(Dispatchers.IO) { FolderAccess.check(context, path) }
+                // Only a permission problem is fixed on the settings screen.
+                needsStorageAccess = access == FolderAccess.Result.NEEDS_PERMISSION ||
+                    access == FolderAccess.Result.DENIED
+                if (access != FolderAccess.Result.OK) {
+                    message = when (access) {
+                        FolderAccess.Result.NEEDS_PERMISSION ->
+                            resources.getString(R.string.folder_location_needs_access)
+
+                        FolderAccess.Result.MISSING ->
+                            resources.getString(R.string.folder_location_missing, path)
+
+                        else -> resources.getString(R.string.folder_location_denied, path)
+                    }
+                    return@launch
+                }
+            }
             message = try {
-                if (photos) SyncEngine.addPhotoFolder(id) else SyncEngine.addFolder(id, onDemand)
+                if (photos) SyncEngine.addPhotoFolder(id) else SyncEngine.addFolder(id, onDemand, path)
+                // A folder a peer offered syncs only once it is shared back;
+                // for any other ID there is nobody offering it and this is a
+                // no-op.
+                SyncEngine.shareWithOfferingDevices(id)
                 folderId = ""
                 // Back to the list the folder is now in.
                 onAdded()
                 null
+            } catch (e: ExistingIgnoresException) {
+                resources.getString(R.string.folder_location_has_ignores, e.path)
             } catch (t: Throwable) {
                 t.message ?: t.javaClass.simpleName
             }
+        }
+    }
+
+    // Choosing a place. The picker's grant is not what the engine uses (it
+    // works on paths), so only the path is kept from it.
+    val pickDirectory = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenDocumentTree(),
+    ) { uri ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        val path = FolderAccess.pathOf(context, uri)
+        if (path == null) {
+            message = resources.getString(R.string.folder_location_not_local)
+        } else {
+            location = path
+            message = null
+            needsStorageAccess = false
+        }
+    }
+
+    // Android 10 and older: a plain runtime permission.
+    val legacyStorageAccess = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission(),
+    ) { granted -> if (granted) add() else message = resources.getString(R.string.folder_location_needs_access) }
+
+    fun requestStorageAccess() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
+            legacyStorageAccess.launch(FolderAccess.LEGACY_PERMISSION)
+            return
+        }
+        try {
+            context.startActivity(FolderAccess.settingsIntent(context))
+        } catch (_: android.content.ActivityNotFoundException) {
+            context.startActivity(FolderAccess.fallbackSettingsIntent())
         }
     }
 
@@ -165,7 +279,20 @@ fun AddFolderScreen(contentPadding: PaddingValues, onAdded: () -> Unit) {
             fullAccess = hasFullLibraryAccess(context)
             // Coming back from the settings with access granted: the warning
             // about not having it is now wrong.
-            if (fullAccess) message = null
+            if (photos && fullAccess) message = null
+            // The same for a chosen directory, which can only be told by
+            // trying it: under Storage Scopes the permission always reads as
+            // granted.
+            if (needsStorageAccess && ownLocation && location.isNotBlank()) {
+                val path = location.trim()
+                scope.launch {
+                    val access = withContext(Dispatchers.IO) { FolderAccess.check(context, path) }
+                    if (access == FolderAccess.Result.OK) {
+                        needsStorageAccess = false
+                        message = null
+                    }
+                }
+            }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
@@ -184,7 +311,7 @@ fun AddFolderScreen(contentPadding: PaddingValues, onAdded: () -> Unit) {
             // Asking again from here reopens the photo picker rather than the
             // allow/limit dialog, so there is no way back to full access from
             // inside the app: the system settings are the only route.
-            message = context.getString(R.string.photo_folder_denied)
+            message = resources.getString(R.string.photo_folder_denied)
             useSettings = true
         }
     }
@@ -224,6 +351,51 @@ fun AddFolderScreen(contentPadding: PaddingValues, onAdded: () -> Unit) {
                         )
                     }
                 }
+                // A photo folder has no directory: its files are the library's.
+                if (!photos) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Checkbox(
+                            checked = ownLocation,
+                            onCheckedChange = {
+                                ownLocation = it
+                                message = null
+                                needsStorageAccess = false
+                                // An existing directory is usually there to be
+                                // synced as it is. On-demand would ignore every
+                                // file already in it, so it starts off.
+                                onDemand = !it
+                            },
+                        )
+                        Column {
+                            Text(
+                                stringResource(R.string.folder_location_title),
+                                style = MaterialTheme.typography.bodyMedium,
+                            )
+                            Text(
+                                stringResource(R.string.folder_location_help),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                    }
+                    if (ownLocation) {
+                        OutlinedTextField(
+                            value = location,
+                            onValueChange = {
+                                location = it
+                                message = null
+                                needsStorageAccess = false
+                            },
+                            label = { Text(stringResource(R.string.hint_folder_location)) },
+                            placeholder = { Text("/storage/emulated/0/Documents") },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                        OutlinedButton(onClick = { pickDirectory.launch(null) }) {
+                            Text(stringResource(R.string.action_choose_location))
+                        }
+                    }
+                }
                 // A photo folder has nothing to fetch on demand: it sends the
                 // library and never receives anything.
                 if (!photos) {
@@ -244,9 +416,11 @@ fun AddFolderScreen(contentPadding: PaddingValues, onAdded: () -> Unit) {
                 }
                 message?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
                 Button(
-                    enabled = folderId.isNotBlank(),
+                    enabled = folderId.isNotBlank() &&
+                        (photos || !ownLocation || location.isNotBlank()),
                     onClick = {
                         when {
+                            !photos && needsStorageAccess -> requestStorageAccess()
                             !photos || fullAccess -> add()
                             useSettings -> context.startActivity(appSettings(context.packageName))
                             else -> photoAccess.launch(photoPermissions())
@@ -255,6 +429,9 @@ fun AddFolderScreen(contentPadding: PaddingValues, onAdded: () -> Unit) {
                 ) {
                     Text(
                         when {
+                            !photos && needsStorageAccess ->
+                                stringResource(R.string.action_grant_storage_access)
+
                             !photos -> stringResource(R.string.action_add_folder_button)
                             useSettings && !fullAccess ->
                                 stringResource(R.string.action_photo_settings)
@@ -354,6 +531,16 @@ fun FolderSettingsScreen(
             }
         }
 
+        // A directory of the user's own is worth naming: it is where the
+        // files are, and what "remove" will leave alone.
+        folder?.takeIf { !it.isInAppStorage }?.let {
+            Text(
+                stringResource(R.string.folder_location_summary, it.path),
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+
         SectionLabel(stringResource(R.string.label_shared_with))
         Card(modifier = Modifier.fillMaxWidth()) {
             if (devices.isEmpty()) {
@@ -450,6 +637,9 @@ fun FolderSettingsScreen(
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text(stringResource(R.string.remove_folder_body))
+                    folder?.takeIf { !it.isInAppStorage && !it.isPhotoFolder }?.let {
+                        Text(stringResource(R.string.remove_folder_own_location, it.path))
+                    }
                     // Opt in, not out. Unlinking leaves the downloaded files
                     // alone; deleting them is not recoverable from in here, so
                     // it has to be asked for rather than assumed.
@@ -457,7 +647,11 @@ fun FolderSettingsScreen(
                     // A photo folder holds no files of its own -- they are the
                     // library's -- so there is nothing to offer to delete, and
                     // offering it would read as "delete my photos".
-                    if (folder?.isPhotoFolder != true) {
+                    //
+                    // Nor is a directory the user chose: it was theirs before
+                    // Dinghy synced it, and deleting it from here would take
+                    // whatever else lived in it too.
+                    if (folder?.isPhotoFolder != true && folder?.isInAppStorage == true) {
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             Checkbox(
                                 checked = deleteFiles,
@@ -481,8 +675,9 @@ fun FolderSettingsScreen(
             confirmButton = {
                 TextButton(onClick = {
                     confirmRemove = false
+                    val delete = deleteFiles && folder?.isInAppStorage == true
                     scope.launch {
-                        runCatching { SyncEngine.removeFolder(folderId, deleteFiles) }
+                        runCatching { SyncEngine.removeFolder(folderId, delete) }
                             .onSuccess { onRemoved() }
                             .onFailure { error = it.message ?: it.javaClass.simpleName }
                     }

@@ -50,6 +50,16 @@ class Settings(context: Context) {
         get() = prefs.getBoolean(KEY_ONBOARDED, false)
         set(value) = prefs.edit().putBoolean(KEY_ONBOARDED, value).apply()
 
+    /**
+     * Folder offers a notification has been posted for, so that one is posted
+     * once per offer rather than on every start. An ID leaves the set when its
+     * offer is gone, so a folder offered again later is announced again.
+     */
+    var notifiedOffers: Set<String>
+        // A copy: the set SharedPreferences returns must not be modified.
+        get() = prefs.getStringSet(KEY_NOTIFIED_OFFERS, emptySet())?.toSet() ?: emptySet()
+        set(value) = prefs.edit().putStringSet(KEY_NOTIFIED_OFFERS, value).apply()
+
     companion object {
         const val PREFS_NAME = "dinghy"
 
@@ -59,5 +69,6 @@ class Settings(context: Context) {
         const val KEY_ONLY_CHARGING = "only_charging"
         const val KEY_ONBOARDED = "onboarded"
         const val KEY_BROWSER_GRID = "browser_grid"
+        const val KEY_NOTIFIED_OFFERS = "notified_offers"
     }
 }

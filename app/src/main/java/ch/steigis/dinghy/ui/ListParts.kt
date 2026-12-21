@@ -42,13 +42,14 @@ internal fun NavigationRow(
     iconRes: Int,
     title: String,
     subtitle: String?,
-    onClick: () -> Unit,
+    /** Null for a row that only informs: it then has no ripple either. */
+    onClick: (() -> Unit)?,
     trailing: @Composable () -> Unit = { RowChevron() },
 ) {
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .clickable(onClick = onClick)
+            .then(if (onClick != null) Modifier.clickable(onClick = onClick) else Modifier)
             .padding(horizontal = 16.dp, vertical = 12.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(12.dp),

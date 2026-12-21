@@ -88,7 +88,24 @@ object SyncEngine {
     private val _changes = MutableSharedFlow<FileChange>(replay = 16, extraBufferCapacity = 64)
     val changes: SharedFlow<FileChange> = _changes.asSharedFlow()
 
+    private val _offers = MutableStateFlow<List<FolderOffer>>(emptyList())
+
+    /**
+     * Folders peers offer that are not synced here yet, kept current from the
+     * engine's events: a peer's offer arrives with its cluster configuration,
+     * and accepting one is a configuration change.
+     */
+    val offers: StateFlow<List<FolderOffer>> = _offers.asStateFlow()
+
     private var client: Client? = null
+
+    /**
+     * Where a folder lands when it is added without a path of its own. A
+     * folder outside it is the user's own directory, which changes what
+     * removing it may do.
+     */
+    @Volatile
+    private var appFilesPath: String? = null
 
     val isRunning: Boolean
         get() = _state.value is EngineState.Running
@@ -112,6 +129,7 @@ object SyncEngine {
                 .apply { mkdirs() }
 
             _state.value = EngineState.Loading
+            appFilesPath = filesDir.canonicalPath
             Log.i(TAG, "loading engine: config=$configDir files=$filesDir")
 
             // Before load(): the engine instantiates a photo folder's
@@ -151,7 +169,9 @@ object SyncEngine {
             // Stop is best-effort; the process may be going away regardless.
             Log.w(TAG, "error while stopping engine", t)
         }
+        // In this order for the same reason as in refreshState().
         _state.value = EngineState.Stopped
+        _offers.value = emptyList()
     }
 
     /**
@@ -240,13 +260,17 @@ object SyncEngine {
         running.folders().toList().mapNotNull { id ->
             val folder = running.folderWithID(id) ?: return@mapNotNull null
             val stats = runCatching { folder.statistics() }.getOrNull()
+            val isPhotoFolder = runCatching { folder.filesystemType() }
+                .getOrNull() == PHOTO_FS_TYPE
             FolderInfo(
                 id = id,
                 label = folder.label().ifEmpty { id },
                 path = folder.path(),
                 isSelective = folder.isSelective,
-                isPhotoFolder = runCatching { folder.filesystemType() }
-                    .getOrNull() == PHOTO_FS_TYPE,
+                isPhotoFolder = isPhotoFolder,
+                // A photo folder's "path" is its layout settings, not a place.
+                isInAppStorage = isPhotoFolder ||
+                    appFilesPath?.let { isSameOrInside(folder.path(), it) } ?: true,
                 isPaused = folder.isPaused,
                 connectedPeers = folder.connectedPeerCount().toInt(),
                 globalFiles = stats?.global?.files ?: 0,
@@ -259,12 +283,73 @@ object SyncEngine {
     /**
      * Adds a folder. [onDemand] creates it selective -- ignores are set to "*",
      * so the index arrives but no content does until something is pinned.
+     *
+     * [path] null puts it in the app's own storage, under its ID. Otherwise it
+     * is a directory the caller has already checked Dinghy can write to (see
+     * `FolderAccess`); it may hold files already, which a full-sync folder
+     * then sends to its peers.
      */
-    suspend fun addFolder(folderId: String, onDemand: Boolean) = withContext(engineDispatcher) {
+    suspend fun addFolder(
+        folderId: String,
+        onDemand: Boolean,
+        path: String? = null,
+    ) = withContext(engineDispatcher) {
         val running = client ?: error("engine is not running")
-        running.addFolder(folderId, "", onDemand, false)
+        // Where the engine will put it, for the overlap check: a folder in
+        // the app's storage can still land inside a directory the user chose
+        // to sync, if that directory contains the app's storage.
+        val root = (path?.let(::File) ?: File(appFilesPath ?: error("engine is not running"), folderId))
+            .canonicalPath
+        // Two folders over the same files would each see the other's
+        // downloads as local changes and send them back and forth.
+        running.folders().toList().forEach { otherId ->
+            val other = running.folderWithID(otherId) ?: return@forEach
+            if (runCatching { other.filesystemType() }.getOrNull() == PHOTO_FS_TYPE) return@forEach
+            val otherRoot = File(other.path()).canonicalPath
+            if (isSameOrInside(root, otherRoot) || isSameOrInside(otherRoot, root)) {
+                error("$root overlaps the folder $otherId at $otherRoot")
+            }
+        }
+
+        if (path == null) {
+            running.addFolder(folderId, "", onDemand, false)
+            refreshState()
+            return@withContext
+        }
+
+        // The engine writes a fresh .stignore into every folder it adds. A
+        // directory that was synced before (by Syncthing elsewhere, say) may
+        // hold one that keeps files out of the sync, and losing it would
+        // start sending them. A full-sync folder gets it back. A selective
+        // folder has to own its .stignore, and the engine keeps only some
+        // kinds of pattern when it makes one, so an on-demand folder over an
+        // existing .stignore is refused rather than quietly losing the file.
+        val previousIgnores = File(root, ".stignore").takeIf { it.isFile }
+            ?.let { runCatching { it.readLines() }.getOrNull() }
+            ?.takeIf { lines -> lines.any { it.isNotBlank() } }
+        if (previousIgnores != null && onDemand) throw ExistingIgnoresException(root)
+
+        running.addFolder(folderId, root, onDemand, false)
+        if (previousIgnores != null && !onDemand) {
+            // Written straight to disk: the engine's own setter refuses while
+            // the new folder is still starting, which is now. Syncthing reads
+            // .stignore again at the start of every scan, so the rescan below
+            // applies it; until then the folder is shared with nobody, and
+            // [shareFolder] waits for that scan before changing that.
+            runCatching {
+                File(root, ".stignore").writeText(previousIgnores.joinToString("\n", postfix = "\n"))
+                ignoresRestoredFor += folderId
+                running.folderWithID(folderId)?.rescanSubdirectory("")
+            }.onFailure { Log.w(TAG, "could not restore .stignore of $folderId", it) }
+        }
         refreshState()
     }
+
+    /**
+     * Folders whose old .stignore was put back after they were added, and
+     * whose files may have been indexed without it for a moment.
+     */
+    private val ignoresRestoredFor = mutableSetOf<String>()
 
     /**
      * Adds a folder that *is* the device's photo library.
@@ -403,11 +488,53 @@ object SyncEngine {
             refreshState()
         }
 
-    suspend fun shareFolder(folderId: String, deviceId: String, share: Boolean) =
+    suspend fun shareFolder(folderId: String, deviceId: String, share: Boolean) {
+        val restored = withContext(engineDispatcher) { folderId in ignoresRestoredFor }
+        if (share && restored) awaitIgnoresApplied(folderId)
         withContext(engineDispatcher) {
             val running = client ?: error("engine is not running")
             running.folderWithID(folderId)?.shareWithDevice(deviceId, share, "")
         }
+    }
+
+    /**
+     * Holds the first share of a folder whose .stignore was restored (see
+     * [addFolder]) until a scan has run with it: a scan that started before
+     * would have indexed the ignored files, and sharing would announce them.
+     *
+     * The rescan is asynchronous and the engine reports no scan times, so
+     * "has run" is a state that was seen busy and then idle for a second
+     * (between two queued scans it is idle only for a moment). A scan
+     * too quick to be seen busy within [SCAN_START_GRACE_MILLIS] is taken as
+     * done: only a small folder scans that fast. The engine's dispatcher is
+     * not held while waiting.
+     */
+    private suspend fun awaitIgnoresApplied(folderId: String) {
+        val started = System.currentTimeMillis()
+        var sawBusy = false
+        var idleSince = 0L
+        val idle = withTimeoutOrNull(IGNORE_RESTORE_WAIT_MILLIS) {
+            while (true) {
+                val state = withContext(engineDispatcher) {
+                    runCatching { client?.folderWithID(folderId)?.state() }.getOrNull()
+                }
+                val now = System.currentTimeMillis()
+                if (state == "idle") {
+                    if (idleSince == 0L) idleSince = now
+                } else {
+                    idleSince = 0L
+                    if (state != null) sawBusy = true
+                }
+                val settled = idleSince != 0L && now - idleSince >= 1_000
+                val graceOver = now - started > SCAN_START_GRACE_MILLIS
+                if (settled && (sawBusy || graceOver)) break
+                delay(200)
+            }
+            true
+        } == true
+        if (!idle) Log.w(TAG, "$folderId did not settle after restoring .stignore; sharing anyway")
+        withContext(engineDispatcher) { ignoresRestoredFor -= folderId }
+    }
 
     // ---- browsing ------------------------------------------------------
 
@@ -685,6 +812,11 @@ object SyncEngine {
 
     private fun refreshState() {
         val running = client ?: return
+        // Offers before the state: whoever waits for Running (the offer
+        // notifications) must not see it paired with an empty list that only
+        // means "not read yet", which would read as every offer withdrawn.
+        runCatching { _offers.value = readOffers(running) }
+            .onFailure { Log.w(TAG, "could not read folder offers", it) }
         try {
             val ownId = running.deviceID()
             // Syncthing's device list always contains the local device, so it
@@ -700,6 +832,41 @@ object SyncEngine {
             )
         } catch (t: Throwable) {
             Log.w(TAG, "could not read engine state", t)
+        }
+    }
+
+    private fun readOffers(running: Client): List<FolderOffer> =
+        running.pendingFolderIDs().toList().sorted().mapNotNull { folderId ->
+            val offeredBy = running.devicesPendingFolder(folderId).toList()
+                .map { id -> id to (running.peerWithID(id)?.let { describe(it, id).displayName } ?: id) }
+            if (offeredBy.isEmpty()) return@mapNotNull null
+            FolderOffer(
+                folderId = folderId,
+                offeredBy = offeredBy,
+                existsHere = running.folderWithID(folderId)?.exists() == true,
+                isEncrypted = runCatching { running.isPendingFolderOfferedReceiveEncrypted(folderId) }
+                    .getOrDefault(false),
+            )
+        }
+
+    /**
+     * Shares [folderId] back with every device offering it, which is what
+     * accepting an offer means: a folder that is not shared with the device
+     * that offered it never receives anything from it.
+     *
+     * Runs in the background, because [shareFolder] may wait for a scan.
+     */
+    fun shareWithOfferingDevices(folderId: String) {
+        scope.launch {
+            val devices = _offers.value.firstOrNull { it.folderId == folderId }?.offeredBy
+                ?.map { it.first }
+                ?: runCatching { client?.devicesPendingFolder(folderId).toList() }.getOrNull()
+                ?: emptyList()
+            devices.forEach { deviceId ->
+                runCatching { shareFolder(folderId, deviceId, true) }
+                    .onFailure { Log.w(TAG, "could not share $folderId with $deviceId", it) }
+            }
+            refreshState()
         }
     }
 
@@ -756,6 +923,23 @@ data class FileChange(
 
 internal fun List<String>.toListOfStrings(): ListOfStrings =
     ListOfStrings().also { out -> forEach(out::append) }
+
+/**
+ * An on-demand folder was asked for over a directory that has an .stignore
+ * of its own, which making it on-demand would replace.
+ */
+class ExistingIgnoresException(val path: String) :
+    IllegalStateException("$path has an .stignore that on-demand would replace")
+
+/** Whether [path] is [root] or somewhere below it, both taken as absolute paths. */
+private const val IGNORE_RESTORE_WAIT_MILLIS = 10 * 60 * 1000L
+private const val SCAN_START_GRACE_MILLIS = 5_000L
+
+internal fun isSameOrInside(path: String, root: String): Boolean {
+    val p = File(path).absolutePath.trimEnd('/')
+    val r = File(root).absolutePath.trimEnd('/')
+    return p == r || p.startsWith("$r/")
+}
 
 /** gomobile exposes string slices as [ListOfStrings] rather than as arrays. */
 internal fun ListOfStrings?.toList(): List<String> {
