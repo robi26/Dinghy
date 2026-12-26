@@ -1,0 +1,9 @@
+Folder names, and a security fix.
+
+* Give a folder a name of your own, when adding it or in its settings; folders your devices offer show their name instead of their ID
+* Security: an app you gave access to one folder could reach files outside it
+* Stop stays stopped, also from the notification and when an app opens the file picker
+* Metered and charging limits now always apply, also to newly added devices
+* Renaming a file in an on-demand folder no longer deletes it on your other devices
+* A photo library that suddenly reads as empty no longer empties the backup
+* Download a copy asks where to save
