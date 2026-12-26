@@ -60,6 +60,14 @@ class Settings(context: Context) {
         get() = prefs.getStringSet(KEY_NOTIFIED_OFFERS, emptySet())?.toSet() ?: emptySet()
         set(value) = prefs.edit().putStringSet(KEY_NOTIFIED_OFFERS, value).apply()
 
+    /**
+     * How many photos the library held when it was last read; 0 if never. Kept
+     * across restarts to tell an emptied library from one that cannot be read.
+     */
+    var lastPhotoCount: Int
+        get() = prefs.getInt(KEY_LAST_PHOTO_COUNT, 0)
+        set(value) = prefs.edit().putInt(KEY_LAST_PHOTO_COUNT, value).apply()
+
     companion object {
         const val PREFS_NAME = "dinghy"
 
@@ -70,5 +78,6 @@ class Settings(context: Context) {
         const val KEY_ONBOARDED = "onboarded"
         const val KEY_BROWSER_GRID = "browser_grid"
         const val KEY_NOTIFIED_OFFERS = "notified_offers"
+        const val KEY_LAST_PHOTO_COUNT = "last_photo_count"
     }
 }

@@ -16,9 +16,13 @@ import ch.steigis.dinghy.binding.sushitrain.Sushitrain
 import ch.steigis.dinghy.photos.PHOTO_FS_TYPE
 import ch.steigis.dinghy.photos.PhotoFolderConfig
 import ch.steigis.dinghy.photos.PhotoFilesystem
+import ch.steigis.dinghy.service.SyncAllowed
+import ch.steigis.dinghy.service.currentSyncAllowed
+import ch.steigis.dinghy.service.runConditions
 import java.io.File
 import java.io.IOException
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
@@ -32,7 +36,6 @@ import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.launch
@@ -63,6 +66,9 @@ object SyncEngine {
 
     /** How long to let photo-library changes settle before scanning. */
     private const val PHOTO_RESCAN_DEBOUNCE_MILLIS = 30_000L
+
+    /** Short enough to look immediate, long enough to absorb a burst of events. */
+    private const val REFRESH_DELAY_MILLIS = 250L
 
     /** Long enough for a folder to come back after a configuration change. */
     private const val FOLDER_RESTART_MILLIS = 2_000L
@@ -100,6 +106,21 @@ object SyncEngine {
     val offers: StateFlow<List<FolderOffer>> = _offers.asStateFlow()
 
     private var client: Client? = null
+
+    private val _syncAllowed = MutableStateFlow<SyncAllowed>(SyncAllowed.Yes)
+
+    /**
+     * Whether the user's run conditions let peers sync right now. Enforced
+     * here rather than by the service, because the DocumentsProvider can have
+     * the engine running without the service.
+     */
+    val syncAllowed: StateFlow<SyncAllowed> = _syncAllowed.asStateFlow()
+
+    /** Follows the run conditions for as long as the engine runs. */
+    private var conditionsJob: Job? = null
+
+    /** The last addresses the engine reported. Only touched on the engine thread. */
+    private var listenAddresses: List<String> = emptyList()
 
     /**
      * Where a folder lands when it is added without a path of its own. A
@@ -149,6 +170,14 @@ object SyncEngine {
             // every peer and is only for recovery.
             newClient.load(false)
 
+            // Before start(), while nothing can connect yet: peers keep the
+            // pause state of the last run, which may have been on Wi-Fi.
+            val appContext = context.applicationContext
+            val allowed = appContext.currentSyncAllowed()
+            _syncAllowed.value = allowed
+            applyPeersPaused(newClient, allowed != SyncAllowed.Yes)
+
+            listenAddresses = emptyList()
             _state.value = EngineState.Starting
             newClient.start()
             // start() constructs the streaming server but does not bind it;
@@ -157,6 +186,7 @@ object SyncEngine {
             client = newClient
             Log.i(TAG, "engine started as ${newClient.shortDeviceID()}")
             refreshState()
+            followRunConditions(appContext)
         } catch (t: Throwable) {
             Log.e(TAG, "engine failed to start", t)
             client = null
@@ -229,6 +259,8 @@ object SyncEngine {
     suspend fun stop() = withContext(engineDispatcher) {
         val running = client ?: return@withContext
         client = null
+        conditionsJob?.cancel()
+        conditionsJob = null
         try {
             running.stop()
             Log.i(TAG, "engine stopped")
@@ -246,16 +278,29 @@ object SyncEngine {
     }
 
     /**
+     * Stops the engine from a caller whose own scope is about to end, such as
+     * a service being destroyed. Runs in order with any later [start].
+     */
+    fun stopLater() {
+        scope.launch { stop() }
+    }
+
+    /**
      * Adds a peer device, optionally pinning static addresses.
      *
      * Addresses are worth setting explicitly whenever discovery cannot work --
      * across a NAT, or where local announce is blocked -- since the default is
-     * "dynamic", which relies on discovery or relays.
+     * "dynamic", which relies on discovery or relays. They replace that
+     * default, so include "dynamic" for a device that also moves around.
      */
     suspend fun addPeer(deviceId: String, addresses: List<String> = emptyList()) =
         withContext(engineDispatcher) {
             val running = client ?: error("engine is not running")
             running.addPeer(deviceId)
+            // New peers start unpaused, and the conditions only act on a change.
+            if (_syncAllowed.value != SyncAllowed.Yes) {
+                running.peerWithID(deviceId)?.setPaused(true)
+            }
             if (addresses.isNotEmpty()) {
                 running.peerWithID(deviceId)?.setAddresses(addresses.toListOfStrings())
             }
@@ -371,6 +416,11 @@ object SyncEngine {
         // to sync, if that directory contains the app's storage.
         val root = (path?.let(::File) ?: File(appFilesPath ?: error("engine is not running"), folderId))
             .canonicalPath
+        // The ID can come from a peer's offer, and "../x" would land outside.
+        val appRoot = appFilesPath
+        if (path == null && (appRoot == null || root == appRoot || !isSameOrInside(root, appRoot))) {
+            error("the folder ID $folderId cannot be used as a directory name")
+        }
         // Two folders over the same files would each see the other's
         // downloads as local changes and send them back and forth.
         running.folders().toList().forEach { otherId ->
@@ -395,9 +445,18 @@ object SyncEngine {
         // folder has to own its .stignore, and the engine keeps only some
         // kinds of pattern when it makes one, so an on-demand folder over an
         // existing .stignore is refused rather than quietly losing the file.
-        val previousIgnores = File(root, ".stignore").takeIf { it.isFile }
-            ?.let { runCatching { it.readLines() }.getOrNull() }
-            ?.takeIf { lines -> lines.any { it.isNotBlank() } }
+        // One that cannot be read refuses the folder: adding it would replace
+        // the file and share what it was there to keep back.
+        val ignoreFile = File(root, ".stignore")
+        val previousIgnores = if (ignoreFile.exists()) {
+            try {
+                ignoreFile.readBytes()
+            } catch (e: IOException) {
+                throw IOException("could not read the existing $ignoreFile, so the folder was not added", e)
+            }.takeIf { it.toString(Charsets.UTF_8).isNotBlank() }
+        } else {
+            null
+        }
         if (previousIgnores != null && onDemand) throw ExistingIgnoresException(root)
 
         running.addFolder(folderId, root, onDemand, false)
@@ -407,11 +466,20 @@ object SyncEngine {
             // .stignore again at the start of every scan, so the rescan below
             // applies it; until then the folder is shared with nobody, and
             // [shareFolder] waits for that scan before changing that.
-            runCatching {
-                File(root, ".stignore").writeText(previousIgnores.joinToString("\n", postfix = "\n"))
-                ignoresRestoredFor += folderId
-                running.folderWithID(folderId)?.rescanSubdirectory("")
-            }.onFailure { Log.w(TAG, "could not restore .stignore of $folderId", it) }
+            ignoresRestoredFor += folderId
+            try {
+                ignoreFile.writeBytes(previousIgnores)
+            } catch (e: IOException) {
+                // Without its ignores the folder would send what they exclude.
+                running.folderWithID(folderId)?.unlink()
+                ignoresRestoredFor -= folderId
+                runCatching { ignoreFile.writeBytes(previousIgnores) }
+                    .onFailure { Log.e(TAG, "the .stignore of $root is lost", it) }
+                refreshState()
+                throw IOException("could not restore $ignoreFile, so the folder was not added", e)
+            }
+            runCatching { running.folderWithID(folderId)?.rescanSubdirectory("") }
+                .onFailure { Log.w(TAG, "could not rescan $folderId", it) }
         }
         refreshState()
     }
@@ -435,6 +503,12 @@ object SyncEngine {
      */
     suspend fun addPhotoFolder(folderId: String) = withContext(engineDispatcher) {
         val running = client ?: error("engine is not running")
+        // A new backup has nothing to lose yet, so an empty library is fine
+        // for it -- unless another photo folder still relies on the check.
+        val hasPhotoFolder = running.folders().toList().any { id ->
+            runCatching { running.folderWithID(id)?.filesystemType() }.getOrNull() == PHOTO_FS_TYPE
+        }
+        if (!hasPhotoFolder) photoFilesystem?.acceptEmptyLibrary()
         running.addSpecialFolder(
             folderId,
             PHOTO_FS_TYPE,
@@ -498,7 +572,7 @@ object SyncEngine {
             val running = client ?: return@launch
             running.folders().toList().forEach { id ->
                 val folder = running.folderWithID(id) ?: return@forEach
-                if (folder.filesystemType() != PHOTO_FS_TYPE) return@forEach
+                if (runCatching { folder.filesystemType() }.getOrNull() != PHOTO_FS_TYPE) return@forEach
                 Log.i(TAG, "photo library changed; rescanning $id")
                 runCatching { folder.rescan() }
                     .onFailure { Log.w(TAG, "could not rescan $id", it) }
@@ -603,7 +677,10 @@ object SyncEngine {
             }
             true
         } == true
-        if (!idle) Log.w(TAG, "$folderId did not settle after restoring .stignore; sharing anyway")
+        // Still in [ignoresRestoredFor], so the next attempt waits again.
+        if (!idle) {
+            throw IOException("$folderId is still scanning with its .stignore; share it again later")
+        }
         withContext(engineDispatcher) { ignoresRestoredFor -= folderId }
     }
 
@@ -672,19 +749,53 @@ object SyncEngine {
             val folder = running.folderWithID(folderId) ?: error("no folder $folderId")
             if (!folder.selective()) return@withContext
 
-            var failure: Exception? = null
-            repeat(SELECT_ATTEMPTS) { attempt ->
-                try {
-                    folder.setLocalFileExplicitlySelected(path, true)
-                    return@withContext
-                } catch (e: Exception) {
-                    failure = e
-                    Log.d(TAG, "could not select $path yet (attempt ${attempt + 1})", e)
-                    if (attempt < SELECT_ATTEMPTS - 1) delay(SELECT_RETRY_MILLIS)
-                }
-            }
-            throw IOException("could not select $path: ${failure?.message}", failure)
+            selectWhenIdle(path) { folder.setLocalFileExplicitlySelected(path, true) }
         }
+
+    /**
+     * Selects under its new name whatever is selected at or below [from], to
+     * be called *before* a rename to [to]. Afterwards would leave a moment in
+     * which a scan finds the old name gone and the new one ignored: a deletion
+     * on every peer, with nothing sent in its place.
+     *
+     * The old name stays selected so that its deletion is sent. Nothing here
+     * is undone if the rename then fails: a selection without a file does no
+     * harm, while the engine's deselect deletes whatever is at the path.
+     */
+    suspend fun selectForRename(folderId: String, from: String, to: String): Unit =
+        withContext(engineDispatcher) {
+            val running = client ?: error("engine is not running")
+            val folder = running.folderWithID(folderId) ?: error("no folder $folderId")
+            // Not selective(): that answers false when it cannot tell, which
+            // here would skip the selection and lose the file on the peers.
+            if (!folder.isSelective) return@withContext
+
+            val source = from.trimEnd('/')
+            val renamed = folder.selectedPaths(false).toList()
+                .map { it.trimEnd('/') }
+                .filter { it == source || it.startsWith("$source/") }
+                .map { to + it.removePrefix(source) }
+            // Empty when an ancestor is selected, which covers the new name
+            // too, or when the entry is not synced at all.
+            if (renamed.isEmpty()) return@withContext
+            selectWhenIdle(to) { folder.setLocalPathsExplicitlySelected(renamed.toListOfStrings()) }
+        }
+
+    /** Runs [select], waiting out a folder that is busy scanning. */
+    private suspend fun selectWhenIdle(path: String, select: () -> Unit) {
+        var failure: Exception? = null
+        repeat(SELECT_ATTEMPTS) { attempt ->
+            try {
+                select()
+                return
+            } catch (e: Exception) {
+                failure = e
+                Log.d(TAG, "could not select $path yet (attempt ${attempt + 1})", e)
+                if (attempt < SELECT_ATTEMPTS - 1) delay(SELECT_RETRY_MILLIS)
+            }
+        }
+        throw IOException("could not select $path: ${failure?.message}", failure)
+    }
 
     /**
      * Asks the engine to index one path now, rather than leaving it to the
@@ -735,21 +846,32 @@ object SyncEngine {
     // ---- run conditions -------------------------------------------------
 
     /**
-     * Pauses or resumes every peer.
+     * Pauses or resumes every peer as the run conditions change.
      *
      * Deliberately pauses *peers* rather than stopping the engine: the index
      * stays loaded, so folders remain browsable and already-downloaded files
      * remain readable while syncing is held off. For an on-demand app that is
      * the difference between "waiting" and "unusable".
      */
-    suspend fun setPeersPaused(paused: Boolean) = withContext(engineDispatcher) {
-        val running = client ?: return@withContext
-        val ownId = running.deviceID()
-        running.peers().toList().filter { it != ownId }.forEach { id ->
-            runCatching { running.peerWithID(id)?.setPaused(paused) }
-                .onFailure { Log.w(TAG, "could not set paused=$paused on $id", it) }
+    private fun followRunConditions(appContext: Context) {
+        conditionsJob?.cancel()
+        conditionsJob = scope.launch {
+            appContext.runConditions().collect { allowed ->
+                val running = client ?: return@collect
+                _syncAllowed.value = allowed
+                applyPeersPaused(running, allowed != SyncAllowed.Yes)
+                refreshState()
+            }
         }
-        refreshState()
+    }
+
+    private fun applyPeersPaused(target: Client, paused: Boolean) {
+        val ownId = target.deviceID()
+        target.peers().toList().filter { it != ownId }.forEach { id ->
+            runCatching {
+                target.peerWithID(id)?.takeIf { it.isPaused != paused }?.setPaused(paused)
+            }.onFailure { Log.w(TAG, "could not set paused=$paused on $id", it) }
+        }
     }
 
     // ---- search -----------------------------------------------------------
@@ -816,10 +938,13 @@ object SyncEngine {
     fun ensureStartedBlocking(context: Context, timeoutMillis: Long = 20_000): Boolean =
         runBlocking {
             if (isRunning) return@runBlocking true
+            // In the engine's scope: a load in progress cannot be cancelled,
+            // so starting it from in here would outlast the timeout.
+            val starting = scope.launch { start(context) }
             withTimeoutOrNull(timeoutMillis) {
-                start(context)
-                state.first { it is EngineState.Running || it is EngineState.Failed }
-            } is EngineState.Running
+                starting.join()
+                isRunning
+            } == true
         }
 
     /** Absolute on-device path of a folder's root. */
@@ -881,6 +1006,22 @@ object SyncEngine {
     /** Recomputes the observable state from the engine. Cheap; safe to call often. */
     suspend fun refresh() = withContext(engineDispatcher) { refreshState() }
 
+    private val refreshPending = AtomicBoolean(false)
+
+    /**
+     * [refreshState] for the engine's events, which come in bursts while
+     * syncing: those within [REFRESH_DELAY_MILLIS] share one refresh.
+     */
+    private fun requestRefresh() {
+        if (!refreshPending.compareAndSet(false, true)) return
+        scope.launch {
+            delay(REFRESH_DELAY_MILLIS)
+            // Cleared first, so an event during the refresh asks for another.
+            refreshPending.set(false)
+            refreshState()
+        }
+    }
+
     private fun refreshState() {
         val running = client ?: return
         // Offers before the state: whoever waits for Running (the offer
@@ -899,7 +1040,7 @@ object SyncEngine {
                 connectedPeers = running.connectedPeerCount().toInt(),
                 totalPeers = peerCount,
                 folders = running.folders()?.count()?.toInt() ?: 0,
-                listenAddresses = emptyList(),
+                listenAddresses = listenAddresses,
             )
         } catch (t: Throwable) {
             Log.w(TAG, "could not read engine state", t)
@@ -948,13 +1089,13 @@ object SyncEngine {
     private class Delegate : ClientDelegate {
         override fun onEvent(event: String?) {
             // Connection and configuration events both change what the UI shows.
-            scope.launch { refreshState() }
+            requestRefresh()
         }
 
         // New in SushitrainCore v2.8. The screens poll for their own data, so
         // a finished scan only needs the same refresh as any other event.
         override fun onFolderScanFinished(folderID: String?) {
-            scope.launch { refreshState() }
+            requestRefresh()
         }
 
         override fun onDeviceDiscovered(deviceID: String?, addresses: ListOfStrings?) {
@@ -968,6 +1109,7 @@ object SyncEngine {
         override fun onListenAddressesChanged(addresses: ListOfStrings?) {
             val list = addresses.toList()
             scope.launch {
+                listenAddresses = list
                 val current = _state.value
                 if (current is EngineState.Running) {
                     _state.value = current.copy(listenAddresses = list)

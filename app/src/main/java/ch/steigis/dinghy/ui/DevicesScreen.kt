@@ -134,7 +134,12 @@ fun DevicesScreen(
                             TextButton(onClick = {
                                 scope.launch {
                                     runCatching {
-                                        SyncEngine.addPeer(device.deviceId, device.addresses)
+                                        // With "dynamic": the announced address
+                                        // is only good on this network.
+                                        SyncEngine.addPeer(
+                                            device.deviceId,
+                                            (device.addresses + "dynamic").distinct(),
+                                        )
                                     }.onFailure {
                                         error = it.message ?: it.javaClass.simpleName
                                     }

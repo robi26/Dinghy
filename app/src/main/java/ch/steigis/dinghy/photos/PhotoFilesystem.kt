@@ -15,6 +15,7 @@ import android.provider.MediaStore
 import android.util.Log
 import ch.steigis.dinghy.binding.sushitrain.CustomFileEntry
 import ch.steigis.dinghy.binding.sushitrain.CustomFilesystemType
+import ch.steigis.dinghy.settings.Settings
 import java.io.FileNotFoundException
 import java.io.IOException
 import java.time.Instant
@@ -82,6 +83,11 @@ class PhotoFilesystem(context: Context) : CustomFilesystemType {
     }
 
     private var watching = false
+
+    /** Lets the next read find no photos, for a folder that has sent none yet. */
+    fun acceptEmptyLibrary() {
+        Settings(appContext).lastPhotoCount = 0
+    }
 
     /**
      * [uri] is the folder's configured path, which for a virtual filesystem is
@@ -520,6 +526,12 @@ private class PhotoLibrary(private val context: Context) {
         }
 
         val count = months.values.sumOf { it.size }
+        // No rows is also what MediaStore answers while it rebuilds its
+        // database. Passing that on would delete the backup on every peer.
+        val settings = Settings(context)
+        checkNotEmptied(previous = settings.lastPhotoCount, current = count)
+        if (settings.lastPhotoCount != count) settings.lastPhotoCount = count
+
         Log.i(TAG, "photo library: $count photos in ${years.size} years")
         return years.map { (year, inYear) -> DirEntry(year, inYear) }
     }
@@ -600,6 +612,16 @@ fun hasFullLibraryAccess(context: Context): Boolean {
         Manifest.permission.READ_EXTERNAL_STORAGE
     }
     return context.checkSelfPermission(permission) == PackageManager.PERMISSION_GRANTED
+}
+
+/** Throws if a library that held photos now reads as holding none. */
+internal fun checkNotEmptied(previous: Int, current: Int) {
+    if (current == 0 && previous > 0) {
+        throw IOException(
+            "the photo library reads as empty but held $previous photos; " +
+                "if they were deleted on purpose, remove this folder and add it again",
+        )
+    }
 }
 
 private fun List<CustomFileEntry>.at(index: Long): CustomFileEntry =

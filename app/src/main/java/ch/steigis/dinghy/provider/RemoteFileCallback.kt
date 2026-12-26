@@ -19,6 +19,8 @@ import java.net.URL
 class RemoteFileCallback(
     private val url: String,
     private val size: Long,
+    /** Called once the descriptor is closed, to let go of what served it. */
+    private val onReleased: () -> Unit = {},
 ) : ProxyFileDescriptorCallback() {
 
     /**
@@ -130,6 +132,7 @@ class RemoteFileCallback(
 
     override fun onRelease() {
         window = null
+        onReleased()
     }
 
     private companion object {

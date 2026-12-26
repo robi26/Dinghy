@@ -560,7 +560,7 @@ fun FolderSettingsScreen(
                                 scope.launch {
                                     runCatching {
                                         SyncEngine.shareFolder(folderId, device.deviceId, want)
-                                    }
+                                    }.onFailure { error = it.message ?: it.javaClass.simpleName }
                                     reload++
                                 }
                             },
