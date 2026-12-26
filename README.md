@@ -82,12 +82,14 @@ array, which is fine for a photo and not for a video.
 When a device shares a folder with the phone, Dinghy lists it under "Offered
 by your devices" on the Folders tab and posts a notification (channel "Folder
 offers", once per offer). Tapping either opens the add-folder screen with the
-folder ID filled in. Adding the folder also shares it back with the devices
+folder ID and the offering device's name for it filled in. Adding the folder also shares it back with the devices
 that offered it, without which it would never receive anything. An offer for
 a folder that already exists here is accepted by tapping it, which only shares
-it. The engine passes on the folder ID but not its name, and offers cannot be
-declined from Dinghy. Encrypted offers (from a device that marked this phone
+it. Offers cannot be declined from Dinghy. Encrypted offers (from a device that marked this phone
 untrusted) are listed but cannot be accepted.
+
+The name of a folder can be changed under its settings. That is local to the
+phone: the folder ID and the names other devices use stay as they are.
 
 ## Folders in your own storage
 

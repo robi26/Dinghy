@@ -333,6 +333,18 @@ private fun DinghyApp(offeredFolder: String?, onOfferOpened: () -> Unit) {
             is Detail.FolderSettings -> FolderSettingsScreen(
                 folderId = detail.folderId,
                 contentPadding = innerPadding,
+                // The screens underneath carry the name in their title.
+                onRenamed = { name ->
+                    stack = stack.map {
+                        when {
+                            it is Detail.Browse && it.folderId == detail.folderId -> it.copy(label = name)
+                            it is Detail.Search && it.folderId == detail.folderId -> it.copy(label = name)
+                            it is Detail.FolderSettings && it.folderId == detail.folderId ->
+                                it.copy(label = name)
+                            else -> it
+                        }
+                    }
+                },
                 // All the way out, not one step: the browser underneath this
                 // screen is showing a folder that no longer exists.
                 onRemoved = { stack = emptyList() },

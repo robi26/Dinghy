@@ -1,5 +1,6 @@
 package ch.steigis.dinghy.provider
 
+import android.content.Context
 import android.database.Cursor
 import android.database.MatrixCursor
 import android.net.Uri
@@ -13,12 +14,24 @@ import android.provider.DocumentsContract
 import android.provider.DocumentsContract.Document
 import android.provider.DocumentsContract.Root
 import android.provider.DocumentsProvider
+import android.util.Log
 import android.webkit.MimeTypeMap
 import ch.steigis.dinghy.R
+import ch.steigis.dinghy.engine.EngineState
 import ch.steigis.dinghy.engine.EntryInfo
 import ch.steigis.dinghy.engine.SyncEngine
+import ch.steigis.dinghy.service.SyncService
+import ch.steigis.dinghy.settings.Settings
 import java.io.File
 import java.io.FileNotFoundException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.drop
+import kotlinx.coroutines.flow.mapNotNull
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 
 /**
@@ -35,15 +48,38 @@ import kotlinx.coroutines.runBlocking
  */
 class DinghyDocumentsProvider : DocumentsProvider() {
 
-    private lateinit var proxyThread: HandlerThread
-    private lateinit var proxyHandler: Handler
+    /** Hears when a file opened for writing is closed. */
+    private lateinit var closeHandler: Handler
 
     override fun onCreate(): Boolean {
-        // Proxy descriptor callbacks must not run on a binder thread: their
-        // reads go out over the network.
-        proxyThread = HandlerThread("dinghy-proxy-fd").apply { start() }
-        proxyHandler = Handler(proxyThread.looper)
+        closeHandler = Handler(HandlerThread("dinghy-file-close").apply { start() }.looper)
+        announceRootChanges()
         return true
+    }
+
+    /**
+     * The picker keeps the roots it was given until it is told to ask again,
+     * and they are gone while syncing is stopped.
+     */
+    private fun announceRootChanges() {
+        val resolver = context?.contentResolver ?: return
+        CoroutineScope(SupervisorJob() + Dispatchers.Default).launch {
+            combine(SyncEngine.state, SyncEngine.renames) { state, renames -> state to renames }
+                .mapNotNull { (state, renames) ->
+                    when (state) {
+                        is EngineState.Running -> state.folders to renames
+                        is EngineState.Stopped -> 0 to renames
+                        // Not on a failure: asking for the roots tries to
+                        // start the engine, which would fail and end up here.
+                        else -> null
+                    }
+                }
+                .distinctUntilChanged()
+                .drop(1)
+                .collect {
+                    resolver.notifyChange(DocumentsContract.buildRootsUri(AUTHORITY), null)
+                }
+        }
     }
 
     // ---- roots -------------------------------------------------------------
@@ -54,7 +90,7 @@ class DinghyDocumentsProvider : DocumentsProvider() {
 
         // The system can call this in a cold process, before anything has
         // started the engine.
-        if (!SyncEngine.ensureStartedBlocking(context)) return cursor
+        if (!startEngine(context)) return cursor
 
         runBlocking { SyncEngine.folders() }.forEach { folder ->
             cursor.newRow().apply {
@@ -113,8 +149,14 @@ class DinghyDocumentsProvider : DocumentsProvider() {
         projection: Array<out String>?,
         sortOrder: String?,
     ): Cursor {
+        // An empty answer means an empty directory, and an app that mirrors
+        // this one would act on it, so not being able to look is an error.
+        requireEngine()
         val cursor = MatrixCursor(projection ?: DEFAULT_DOCUMENT_PROJECTION)
         val (folderId, path) = parse(parentDocumentId)
+        if (runBlocking { SyncEngine.folderPath(folderId) } == null) {
+            throw FileNotFoundException("no folder $folderId")
+        }
         val prefix = if (path.isEmpty()) "" else path.trimEnd('/') + "/"
 
         val writable = !runBlocking { SyncEngine.isPhotoFolder(folderId) }
@@ -124,8 +166,8 @@ class DinghyDocumentsProvider : DocumentsProvider() {
     }
 
     override fun isChildDocument(parentDocumentId: String, documentId: String): Boolean {
-        val (parentFolder, parentPath) = parse(parentDocumentId)
-        val (childFolder, childPath) = parse(documentId)
+        val (parentFolder, parentPath) = split(parentDocumentId) ?: return false
+        val (childFolder, childPath) = split(documentId) ?: return false
         if (parentFolder != childFolder) return false
         if (parentPath.isEmpty()) return childPath.isNotEmpty()
         return childPath.startsWith(parentPath.trimEnd('/') + "/")
@@ -159,6 +201,7 @@ class DinghyDocumentsProvider : DocumentsProvider() {
     ): Cursor {
         val cursor = MatrixCursor(projection ?: DEFAULT_DOCUMENT_PROJECTION)
         if (query.isBlank()) return cursor
+        requireEngine()
         // Searches the global index, so results include files that are not on
         // this device -- the same set the in-app browser shows.
         val writable = !runBlocking { SyncEngine.isPhotoFolder(rootId) }
@@ -182,10 +225,8 @@ class DinghyDocumentsProvider : DocumentsProvider() {
             // like any other local change, so they propagate to every peer that
             // shares the folder. Only paths that exist on disk can be written:
             // there is nothing to modify for a file that was never downloaded.
-            val root = runBlocking { SyncEngine.folderPath(folderId) }
-                ?: throw FileNotFoundException("no folder $folderId")
-            val file = File(root, path)
-            if (!file.exists() && file.parentFile?.isDirectory != true) {
+            val file = writableFile(folderId, path)
+            if (!file.isFile) {
                 throw UnsupportedOperationException(
                     "Cannot write $path: it is not downloaded to this device",
                 )
@@ -198,16 +239,14 @@ class DinghyDocumentsProvider : DocumentsProvider() {
             return ParcelFileDescriptor.open(
                 file,
                 ParcelFileDescriptor.parseMode(mode),
-                proxyHandler,
+                closeHandler,
             ) { SyncEngine.rescanLater(folderId, path) }
         }
         val entry = runBlocking { SyncEngine.entry(folderId, path) }
             ?: throw FileNotFoundException("no entry $documentId")
 
         if (entry.isLocallyPresent) {
-            val root = runBlocking { SyncEngine.folderPath(folderId) }
-                ?: throw FileNotFoundException("no folder $folderId")
-            val file = File(root, path)
+            val file = localFile(folderId, path)
             if (file.isFile) {
                 return ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY)
             }
@@ -219,11 +258,19 @@ class DinghyDocumentsProvider : DocumentsProvider() {
 
         val storage = context?.getSystemService(StorageManager::class.java)
             ?: throw FileNotFoundException("no storage manager")
-        return storage.openProxyFileDescriptor(
-            ParcelFileDescriptor.MODE_READ_ONLY,
-            RemoteFileCallback(url, entry.size),
-            proxyHandler,
-        )
+        // A thread per file: a read waits for a peer, for minutes if it has
+        // stalled, and must not hold up every other open file meanwhile.
+        val thread = HandlerThread("dinghy-proxy-fd").apply { start() }
+        return try {
+            storage.openProxyFileDescriptor(
+                ParcelFileDescriptor.MODE_READ_ONLY,
+                RemoteFileCallback(url, entry.size, onReleased = { thread.quitSafely() }),
+                Handler(thread.looper),
+            )
+        } catch (t: Throwable) {
+            thread.quitSafely()
+            throw t
+        }
     }
 
     // ---- writes ------------------------------------------------------------
@@ -233,21 +280,22 @@ class DinghyDocumentsProvider : DocumentsProvider() {
         mimeType: String,
         displayName: String,
     ): String {
+        requireEngine()
+        requirePlainName(displayName)
         val (folderId, parentPath) = parse(parentDocumentId)
+        val childPath = if (parentPath.isEmpty()) displayName else "${parentPath.trimEnd('/')}/$displayName"
+        val target = writableFile(folderId, childPath)
         val parent = localFile(folderId, parentPath)
         if (!parent.isDirectory && !parent.mkdirs()) {
             throw FileNotFoundException("$parentPath is not available on this device")
         }
 
-        val target = File(parent, displayName)
         val created = if (mimeType == Document.MIME_TYPE_DIR) {
             target.mkdir()
         } else {
             target.createNewFile()
         }
         if (!created) throw FileNotFoundException("could not create $displayName")
-
-        val childPath = if (parentPath.isEmpty()) displayName else "$parentPath/$displayName"
 
         // An on-demand folder ignores everything it was not told to keep, and
         // an ignored file is never offered to a peer: unselected, the new file
@@ -270,8 +318,9 @@ class DinghyDocumentsProvider : DocumentsProvider() {
     }
 
     override fun deleteDocument(documentId: String) {
+        requireEngine()
         val (folderId, path) = parse(documentId)
-        val file = localFile(folderId, path)
+        val file = writableFile(folderId, path)
         if (!file.exists()) {
             throw UnsupportedOperationException(
                 "Cannot delete $path: it is not downloaded to this device",
@@ -281,25 +330,56 @@ class DinghyDocumentsProvider : DocumentsProvider() {
     }
 
     override fun renameDocument(documentId: String, displayName: String): String {
+        requireEngine()
+        requirePlainName(displayName)
         val (folderId, path) = parse(documentId)
-        val file = localFile(folderId, path)
+        val file = writableFile(folderId, path)
         if (!file.exists()) {
             throw UnsupportedOperationException(
                 "Cannot rename $path: it is not downloaded to this device",
             )
         }
-        val target = File(file.parentFile, displayName)
-        if (!file.renameTo(target)) throw FileNotFoundException("could not rename $path")
-
         val parentPath = path.trimEnd('/').substringBeforeLast('/', "")
         val newPath = if (parentPath.isEmpty()) displayName else "$parentPath/$displayName"
+        val target = writableFile(folderId, newPath)
+
+        // renameTo replaces an existing file without a word, and a name only
+        // the index knows belongs to a file on another device. A change of
+        // case is neither: shared storage finds the file itself.
+        val changesCaseOnly = displayName.equals(file.name, ignoreCase = true)
+        if (!changesCaseOnly &&
+            (target.exists() || runBlocking { SyncEngine.entry(folderId, newPath) } != null)
+        ) {
+            throw FileNotFoundException("$displayName already exists")
+        }
+
+        try {
+            runBlocking { SyncEngine.selectForRename(folderId, path, newPath) }
+        } catch (e: Exception) {
+            throw FileNotFoundException("could not select $displayName: ${e.message}")
+        }
+        if (!file.renameTo(target)) throw FileNotFoundException("could not rename $path")
+
+        // Both names: the new file has to be sent, and the old one's deletion.
+        SyncEngine.rescanLater(folderId, newPath)
+        SyncEngine.rescanLater(folderId, path)
         return documentId(folderId, newPath)
     }
 
     private fun localFile(folderId: String, path: String): File {
         val root = runBlocking { SyncEngine.folderPath(folderId) }
             ?: throw FileNotFoundException("no folder $folderId")
-        return if (path.isEmpty()) File(root) else File(root, path)
+        // A photo folder's "path" is its settings, not a place on disk.
+        if (!root.startsWith("/")) throw FileNotFoundException("$folderId has no files on disk")
+        return fileInside(root, path)
+    }
+
+    /** [localFile] for changing it, which rules out the folder itself. */
+    private fun writableFile(folderId: String, path: String): File {
+        if (path.trim('/').isEmpty() || isSyncthingInternal(path)) {
+            throw FileNotFoundException("$folderId:$path cannot be changed")
+        }
+        return localFile(folderId, path)
     }
 
     // ---- helpers -----------------------------------------------------------
@@ -312,9 +392,27 @@ class DinghyDocumentsProvider : DocumentsProvider() {
      */
     private fun requireEngine() {
         val context = context ?: throw FileNotFoundException("no context")
-        if (!SyncEngine.ensureStartedBlocking(context)) {
+        if (!startEngine(context)) {
             throw FileNotFoundException("the sync engine is not running")
         }
+    }
+
+    /**
+     * Starts the engine for another app's request, unless the user stopped
+     * syncing: any app opening a picker would otherwise undo that.
+     */
+    private fun startEngine(context: Context): Boolean {
+        if (SyncEngine.isRunning) return true
+        if (!Settings(context).syncEnabled) return false
+        // With its notification where Android allows starting a service from
+        // here. Where it does not, the engine still runs for this request, and
+        // applies the run conditions itself.
+        try {
+            SyncService.start(context)
+        } catch (e: IllegalStateException) {
+            Log.i(TAG, "starting the engine without its service", e)
+        }
+        return SyncEngine.ensureStartedBlocking(context)
     }
 
     private fun MatrixCursor.addEntry(folderId: String, entry: EntryInfo, writable: Boolean) {
@@ -358,10 +456,15 @@ class DinghyDocumentsProvider : DocumentsProvider() {
      */
     private fun documentId(folderId: String, path: String) = "$folderId:$path"
 
-    private fun parse(documentId: String): Pair<String, String> {
+    private fun parse(documentId: String): Pair<String, String> =
+        split(documentId) ?: throw FileNotFoundException("malformed document id $documentId")
+
+    /** Null if malformed, which includes a path that climbs with "..". */
+    private fun split(documentId: String): Pair<String, String>? {
         val index = documentId.indexOf(':')
-        if (index < 0) throw FileNotFoundException("malformed document id $documentId")
-        return documentId.substring(0, index) to documentId.substring(index + 1)
+        if (index < 0) return null
+        val path = documentId.substring(index + 1)
+        return if (isPlainPath(path)) documentId.substring(0, index) to path else null
     }
 
     companion object {
@@ -377,6 +480,7 @@ class DinghyDocumentsProvider : DocumentsProvider() {
         fun documentUri(folderId: String, path: String): Uri =
             DocumentsContract.buildDocumentUri(AUTHORITY, "$folderId:$path")
 
+        private const val TAG = "DocumentsProvider"
         private const val SEARCH_LIMIT = 200L
 
         private val DEFAULT_ROOT_PROJECTION = arrayOf(

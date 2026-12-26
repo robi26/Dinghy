@@ -12,6 +12,7 @@ import androidx.test.platform.app.InstrumentationRegistry
 import ch.steigis.dinghy.engine.EntryInfo
 import ch.steigis.dinghy.engine.SyncEngine
 import java.io.ByteArrayOutputStream
+import java.io.IOException
 import java.time.Instant
 import java.time.ZoneOffset
 import kotlinx.coroutines.delay
@@ -19,6 +20,7 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeoutOrNull
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Assume.assumeTrue
 import org.junit.Before
@@ -114,6 +116,14 @@ class PhotoFolderTest {
         // Nothing was copied: the folder has no directory of its own on disk.
         val path = runBlocking { SyncEngine.folderPath(folderId) }
         assertEquals("a photo folder keeps settings in its path, not a path", CONFIG, path)
+    }
+
+    /** Empty means "everything was deleted" to every peer holding the backup. */
+    @Test
+    fun aLibraryThatTurnsEmptyIsAnError() {
+        checkNotEmptied(previous = 0, current = 0)
+        checkNotEmptied(previous = 5, current = 1)
+        assertThrows(IOException::class.java) { checkNotEmptied(previous = 5, current = 0) }
     }
 
     /**

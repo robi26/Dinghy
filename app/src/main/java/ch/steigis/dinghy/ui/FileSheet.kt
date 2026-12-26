@@ -1,9 +1,14 @@
 package ch.steigis.dinghy.ui
 
+import android.content.Context
 import android.content.Intent
+import android.net.Uri
+import android.provider.DocumentsContract
 import android.util.Log
 import android.webkit.MimeTypeMap
 import android.widget.Toast
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -34,9 +39,15 @@ import ch.steigis.dinghy.engine.EntryInfo
 import ch.steigis.dinghy.engine.SyncEngine
 import ch.steigis.dinghy.provider.DinghyDocumentsProvider
 import java.io.File
+import java.io.IOException
 import java.text.DateFormat
 import java.util.Date
+import java.util.UUID
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 /**
  * Actions for one file.
@@ -58,6 +69,30 @@ fun FileSheet(folderId: String, entry: EntryInfo, onDismiss: () -> Unit) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     var progress by remember { mutableStateOf<Double?>(null) }
     var status by remember { mutableStateOf<String?>(null) }
+
+    // Where the copy goes is the user's to choose: Dinghy's own directory is
+    // hidden from file managers since Android 11.
+    val saveCopy = rememberLauncherForActivityResult(
+        ActivityResultContracts.CreateDocument(
+            entry.mimeTypeOrDefault().takeIf { it != "*/*" } ?: "application/octet-stream",
+        ),
+    ) { destination ->
+        if (destination == null) return@rememberLauncherForActivityResult
+        scope.launch {
+            progress = 0.0
+            status = null
+            status = try {
+                downloadTo(context, folderId, entry, destination) { progress = it }
+                Toast.makeText(context, "Saved ${entry.name}", Toast.LENGTH_SHORT).show()
+                "Saved ${entry.name}"
+            } catch (e: CancellationException) {
+                throw e
+            } catch (t: Throwable) {
+                t.message ?: t.javaClass.simpleName
+            }
+            progress = null
+        }
+    }
 
     ModalBottomSheet(onDismissRequest = onDismiss, sheetState = sheetState) {
         Column(
@@ -127,27 +162,42 @@ fun FileSheet(folderId: String, entry: EntryInfo, onDismiss: () -> Unit) {
                 OutlinedButton(
                     enabled = progress == null,
                     onClick = {
-                        scope.launch {
-                            progress = 0.0
-                            status = null
-                            val target = File(
-                                context.getExternalFilesDir("downloads"),
-                                entry.name,
-                            )
-                            status = try {
-                                SyncEngine.download(folderId, entry.path, target) { fraction ->
-                                    progress = fraction
-                                }
-                                Toast.makeText(context, "Saved ${entry.name}", Toast.LENGTH_SHORT)
-                                    .show()
-                                "Saved to ${target.absolutePath}"
-                            } catch (t: Throwable) {
-                                t.message ?: t.javaClass.simpleName
-                            }
-                            progress = null
-                        }
+                        runCatching { saveCopy.launch(entry.name) }
+                            .onFailure { status = "No app on this device can choose where to save" }
                     },
                 ) { Text("Download a copy") }
+            }
+        }
+    }
+}
+
+/**
+ * Downloads [entry] into the document at [destination], by way of the cache:
+ * the engine writes to a path, and a document need not have one. A copy that
+ * does not finish is deleted rather than left looking like the file.
+ */
+private suspend fun downloadTo(
+    context: Context,
+    folderId: String,
+    entry: EntryInfo,
+    destination: Uri,
+    onProgress: (Double) -> Unit,
+) {
+    val temporary = File(context.cacheDir, "copy-${UUID.randomUUID()}")
+    var finished = false
+    try {
+        SyncEngine.download(folderId, entry.path, temporary, onProgress)
+        withContext(Dispatchers.IO) {
+            val output = context.contentResolver.openOutputStream(destination, "wt")
+                ?: throw IOException("could not write to the chosen place")
+            output.use { out -> temporary.inputStream().use { it.copyTo(out) } }
+        }
+        finished = true
+    } finally {
+        withContext(NonCancellable + Dispatchers.IO) {
+            temporary.delete()
+            if (!finished) {
+                runCatching { DocumentsContract.deleteDocument(context.contentResolver, destination) }
             }
         }
     }

@@ -83,7 +83,7 @@ class OfferNotifier(context: Context) {
             .setContentText(
                 context.getString(
                     if (offer.existsHere) R.string.offer_notification_text_share else R.string.offer_notification_text,
-                    offer.folderId,
+                    offer.displayName,
                 ),
             )
             .setContentIntent(open)

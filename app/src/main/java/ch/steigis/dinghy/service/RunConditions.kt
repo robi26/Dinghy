@@ -31,6 +31,25 @@ sealed interface SyncAllowed {
     data object NoNetwork : SyncAllowed
 }
 
+/** Whether the configured run conditions are met at this moment. */
+fun Context.currentSyncAllowed(): SyncAllowed {
+    val settings = Settings(this)
+    val connectivity = getSystemService(ConnectivityManager::class.java)
+    val capabilities = connectivity.getNetworkCapabilities(connectivity.activeNetwork)
+    if (capabilities == null ||
+        !capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+    ) {
+        return SyncAllowed.NoNetwork
+    }
+    if (!settings.syncOnMetered &&
+        !capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED)
+    ) {
+        return SyncAllowed.MeteredNetwork
+    }
+    if (settings.syncOnlyWhenCharging && !isCharging()) return SyncAllowed.NotCharging
+    return SyncAllowed.Yes
+}
+
 /**
  * Emits whether the configured run conditions are met, updating whenever the
  * network or charging state changes.
@@ -39,23 +58,7 @@ fun Context.runConditions(): Flow<SyncAllowed> = callbackFlow {
     val settings = Settings(this@runConditions)
     val connectivity = getSystemService(ConnectivityManager::class.java)
 
-    fun evaluate(): SyncAllowed {
-        val capabilities = connectivity.getNetworkCapabilities(connectivity.activeNetwork)
-        if (capabilities == null ||
-            !capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
-        ) {
-            return SyncAllowed.NoNetwork
-        }
-        if (!settings.syncOnMetered &&
-            !capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED)
-        ) {
-            return SyncAllowed.MeteredNetwork
-        }
-        if (settings.syncOnlyWhenCharging && !isCharging()) {
-            return SyncAllowed.NotCharging
-        }
-        return SyncAllowed.Yes
-    }
+    fun evaluate(): SyncAllowed = currentSyncAllowed()
 
     fun evaluateLogged(source: String): SyncAllowed {
         val result = evaluate()

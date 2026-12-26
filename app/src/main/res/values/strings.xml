@@ -5,8 +5,8 @@
     <string name="channel_sync">Sync status</string>
     <string name="channel_offers">Folder offers</string>
     <string name="offer_notification_title">%1$s wants to share a folder</string>
-    <string name="offer_notification_text">Folder ID \u201c%1$s\u201d. Tap to add it.</string>
-    <string name="offer_notification_text_share">Folder ID \u201c%1$s\u201d, which is already on this device. Tap to share it.</string>
+    <string name="offer_notification_text">\u201c%1$s\u201d. Tap to add it.</string>
+    <string name="offer_notification_text_share">\u201c%1$s\u201d, which is already on this device. Tap to share it.</string>
     <string name="status_stopped">Stopped</string>
     <string name="status_loading">Opening database…</string>
     <string name="status_starting">Starting…</string>
@@ -80,6 +80,10 @@
         <item quantity="other">%1$d files</item>
     </plurals>
     <string name="hint_folder_id">Folder ID</string>
+    <string name="hint_folder_name">Name (optional)</string>
+    <string name="label_folder_name">Name</string>
+    <string name="folder_name_help">Only changes what this device shows. Leave empty to show the folder ID: %1$s</string>
+    <string name="action_save_name">Save name</string>
     <string name="hint_folder_id_help">Must match the folder ID on your other device.</string>
     <string name="folder_on_demand_title">On-demand</string>
     <string name="folder_location_title">Use a folder on this device</string>

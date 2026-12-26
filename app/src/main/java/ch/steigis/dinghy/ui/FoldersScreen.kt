@@ -135,7 +135,7 @@ private fun OfferRow(offer: FolderOffer, onAcceptOffer: (String) -> Unit) {
     val names = offer.offeredBy.joinToString { it.second }
     NavigationRow(
         iconRes = R.drawable.ic_folder,
-        title = offer.folderId,
+        title = offer.displayName,
         subtitle = when {
             offer.isEncrypted -> stringResource(R.string.offer_encrypted, names)
             offer.existsHere -> stringResource(R.string.offer_exists_here, names)
@@ -183,6 +183,11 @@ fun AddFolderScreen(
     initialFolderId: String = "",
 ) {
     var folderId by remember(initialFolderId) { mutableStateOf(initialFolderId) }
+    val offers by SyncEngine.offers.collectAsStateWithLifecycle()
+    // Null until edited: the offering device's name for the folder, which can
+    // still arrive while this screen is open.
+    var typedName by remember(initialFolderId) { mutableStateOf<String?>(null) }
+    val name = typedName ?: offers.firstOrNull { it.folderId == folderId.trim() }?.label.orEmpty()
     var onDemand by remember { mutableStateOf(true) }
     var photos by remember { mutableStateOf(false) }
     // Off: the folder goes in Dinghy's own storage, under its ID.
@@ -218,7 +223,11 @@ fun AddFolderScreen(
                 }
             }
             message = try {
-                if (photos) SyncEngine.addPhotoFolder(id) else SyncEngine.addFolder(id, onDemand, path)
+                if (photos) {
+                    SyncEngine.addPhotoFolder(id, name)
+                } else {
+                    SyncEngine.addFolder(id, onDemand, path, name)
+                }
                 // A folder a peer offered syncs only once it is shared back;
                 // for any other ID there is nobody offering it and this is a
                 // no-op.
@@ -333,6 +342,13 @@ fun AddFolderScreen(
                     stringResource(R.string.hint_folder_id_help),
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                OutlinedTextField(
+                    value = name,
+                    onValueChange = { typedName = it },
+                    label = { Text(stringResource(R.string.hint_folder_name)) },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
                 )
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Checkbox(
@@ -453,8 +469,11 @@ fun AddFolderScreen(
 fun FolderSettingsScreen(
     folderId: String,
     contentPadding: PaddingValues,
+    onRenamed: (name: String) -> Unit,
     onRemoved: () -> Unit,
 ) {
+    // Null until edited, so the field follows the folder's current name.
+    var typedName by remember(folderId) { mutableStateOf<String?>(null) }
     var devices by remember(folderId) { mutableStateOf<List<DeviceInfo>>(emptyList()) }
     var shares by remember(folderId) { mutableStateOf<Map<String, Boolean>>(emptyMap()) }
     var reload by remember(folderId) { mutableStateOf(0) }
@@ -475,6 +494,45 @@ fun FolderSettingsScreen(
     }
 
     TabColumn(contentPadding) {
+        SectionLabel(stringResource(R.string.label_folder_name))
+        Card(modifier = Modifier.fillMaxWidth()) {
+            Column(
+                modifier = Modifier.padding(16.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                val currentName = folder?.label.orEmpty()
+                OutlinedTextField(
+                    value = typedName ?: currentName,
+                    onValueChange = { typedName = it },
+                    enabled = folder != null,
+                    label = { Text(stringResource(R.string.hint_folder_name)) },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                Text(
+                    stringResource(R.string.folder_name_help, folderId),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                Button(
+                    enabled = folder != null && typedName != null && typedName?.trim() != currentName,
+                    onClick = {
+                        val name = typedName.orEmpty().trim()
+                        scope.launch {
+                            runCatching { SyncEngine.setFolderLabel(folderId, name) }
+                                .onSuccess {
+                                    error = null
+                                    folder = folder?.copy(label = name.ifEmpty { folderId })
+                                    typedName = null
+                                    onRenamed(name.ifEmpty { folderId })
+                                }
+                                .onFailure { error = it.message ?: it.javaClass.simpleName }
+                        }
+                    },
+                ) { Text(stringResource(R.string.action_save_name)) }
+            }
+        }
+
         SectionLabel(stringResource(R.string.label_folder_sync))
         Card(modifier = Modifier.fillMaxWidth()) {
             Row(
@@ -560,7 +618,7 @@ fun FolderSettingsScreen(
                                 scope.launch {
                                     runCatching {
                                         SyncEngine.shareFolder(folderId, device.deviceId, want)
-                                    }
+                                    }.onFailure { error = it.message ?: it.javaClass.simpleName }
                                     reload++
                                 }
                             },

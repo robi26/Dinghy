@@ -111,6 +111,8 @@ data class EntryInfo(
  */
 data class FolderOffer(
     val folderId: String,
+    /** What the offering devices call it; empty if none of them named it. */
+    val label: String,
     /** The offering devices' IDs and names, in that order. */
     val offeredBy: List<Pair<String, String>>,
     /** A folder with this ID exists here; accepting only shares it. */
@@ -120,4 +122,7 @@ data class FolderOffer(
      * Dinghy has no receive-encrypted folders, so it cannot be accepted.
      */
     val isEncrypted: Boolean,
-)
+) {
+    /** Never blank: an unnamed folder is shown by its ID. */
+    val displayName: String get() = label.ifBlank { folderId }
+}

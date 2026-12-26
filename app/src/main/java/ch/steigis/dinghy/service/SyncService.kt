@@ -17,6 +17,7 @@ import androidx.lifecycle.lifecycleScope
 import ch.steigis.dinghy.R
 import ch.steigis.dinghy.engine.EngineState
 import ch.steigis.dinghy.engine.SyncEngine
+import ch.steigis.dinghy.settings.Settings
 import ch.steigis.dinghy.ui.MainActivity
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
@@ -60,48 +61,43 @@ class SyncService : LifecycleService() {
             }
         }
 
-        // Hold syncing off when the user's conditions are not met. Peers are
-        // paused rather than the engine stopped, so browsing keeps working.
-        //
-        // Combined with the engine state on purpose: the conditions flow emits
-        // as soon as the service is created, which is before the engine has
-        // loaded. Applying the result then is a no-op, and since the flow only
-        // re-emits on change, peers would stay however they were left -- paused
-        // across a restart, in the worst case, with nothing to un-pause them.
+        // The engine pauses the peers itself when the run conditions are not
+        // met; what is left for here is saying so, and the multicast lock.
         lifecycleScope.launch {
-            combine(
-                applicationContext.runConditions(),
-                SyncEngine.state,
-            ) { allowed, state -> allowed to state }
-                .filter { (_, state) -> state is EngineState.Running }
-                .map { (allowed, _) -> allowed }
-                .distinctUntilChanged()
-                .collectLatest { allowed ->
-                    blockedBy = allowed
-                    val syncing = allowed == SyncAllowed.Yes
-                    SyncEngine.setPeersPaused(!syncing)
-                    // Tied to the same condition as pausing: no point keeping
-                    // the radio unfiltered when no peer is allowed to talk.
-                    discoveryLock.setHeld(syncing)
-                    if (isForegroundStarted) {
-                        notificationManager.notify(
-                            NOTIFICATION_ID,
-                            buildNotification(SyncEngine.state.value),
-                        )
-                    }
+            SyncEngine.syncAllowed.collectLatest { allowed ->
+                blockedBy = allowed
+                if (isForegroundStarted) {
+                    notificationManager.notify(
+                        NOTIFICATION_ID,
+                        buildNotification(SyncEngine.state.value),
+                    )
                 }
+            }
+        }
+
+        // No point keeping the radio unfiltered when no peer is allowed to talk.
+        lifecycleScope.launch {
+            combine(SyncEngine.state, SyncEngine.syncAllowed) { state, allowed ->
+                state is EngineState.Running && allowed == SyncAllowed.Yes
+            }
+                .distinctUntilChanged()
+                .collectLatest { discoveryLock.setHeld(it) }
         }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         super.onStartCommand(intent, flags, startId)
 
-        if (intent?.action == ACTION_STOP) {
+        if (intent?.action == ACTION_STOP || intent?.action == ACTION_STOP_FROM_NOTIFICATION) {
             Log.i(TAG, "stop requested")
+            // The app and the tile record this before they send ACTION_STOP.
+            // The notification comes straight here, and has to stick as well.
+            if (intent.action == ACTION_STOP_FROM_NOTIFICATION) Settings(this).syncEnabled = false
             discoveryLock.setHeld(false)
             lifecycleScope.launch {
                 SyncEngine.stop()
-                stopSelf()
+                // With the ID: a Start that arrived meanwhile keeps the service.
+                stopSelf(startId)
             }
             return START_NOT_STICKY
         }
@@ -119,7 +115,8 @@ class SyncService : LifecycleService() {
         // The engine deliberately outlives a bare unbind but not the service:
         // if the service is going away, the node should stop cleanly so the
         // database lock is released.
-        lifecycleScope.launch { SyncEngine.stop() }
+        // Not in lifecycleScope, which the next line cancels.
+        SyncEngine.stopLater()
         super.onDestroy()
     }
 
@@ -158,7 +155,7 @@ class SyncService : LifecycleService() {
         val stop = PendingIntent.getService(
             this,
             1,
-            Intent(this, SyncService::class.java).setAction(ACTION_STOP),
+            Intent(this, SyncService::class.java).setAction(ACTION_STOP_FROM_NOTIFICATION),
             PendingIntent.FLAG_IMMUTABLE,
         )
 
@@ -211,6 +208,7 @@ class SyncService : LifecycleService() {
         private const val CHANNEL_ID = "sync"
         private const val NOTIFICATION_ID = 1
         const val ACTION_STOP = "ch.steigis.dinghy.STOP"
+        private const val ACTION_STOP_FROM_NOTIFICATION = "ch.steigis.dinghy.STOP_FROM_NOTIFICATION"
 
         fun start(context: Context) {
             context.startForegroundService(Intent(context, SyncService::class.java))
