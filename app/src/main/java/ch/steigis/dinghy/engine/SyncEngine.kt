@@ -404,11 +404,14 @@ object SyncEngine {
      * is a directory the caller has already checked Dinghy can write to (see
      * `FolderAccess`); it may hold files already, which a full-sync folder
      * then sends to its peers.
+     *
+     * [label] is the name shown for it; blank shows the ID.
      */
     suspend fun addFolder(
         folderId: String,
         onDemand: Boolean,
         path: String? = null,
+        label: String = "",
     ) = withContext(engineDispatcher) {
         val running = client ?: error("engine is not running")
         // Where the engine will put it, for the overlap check: a folder in
@@ -434,6 +437,7 @@ object SyncEngine {
 
         if (path == null) {
             running.addFolder(folderId, "", onDemand, false)
+            labelNewFolder(running, folderId, label)
             refreshState()
             return@withContext
         }
@@ -460,6 +464,8 @@ object SyncEngine {
         if (previousIgnores != null && onDemand) throw ExistingIgnoresException(root)
 
         running.addFolder(folderId, root, onDemand, false)
+        // Before the ignores: it restarts the folder, and with it any scan.
+        labelNewFolder(running, folderId, label)
         if (previousIgnores != null && !onDemand) {
             // Written straight to disk: the engine's own setter refuses while
             // the new folder is still starting, which is now. Syncthing reads
@@ -501,7 +507,7 @@ object SyncEngine {
      * The path a normal folder would have is where the layout settings live --
      * for a virtual filesystem the engine only passes the string through.
      */
-    suspend fun addPhotoFolder(folderId: String) = withContext(engineDispatcher) {
+    suspend fun addPhotoFolder(folderId: String, label: String = "") = withContext(engineDispatcher) {
         val running = client ?: error("engine is not running")
         // A new backup has nothing to lose yet, so an empty library is fine
         // for it -- unless another photo folder still relies on the check.
@@ -515,6 +521,7 @@ object SyncEngine {
             PhotoFolderConfig.DEFAULT_JSON,
             "sendonly",
         )
+        labelNewFolder(running, folderId, label)
         running.folderWithID(folderId)?.let { folder ->
             // The virtual filesystem has nothing to watch: changes arrive as
             // MediaStore notifications instead. Left on, the folder would
@@ -527,11 +534,41 @@ object SyncEngine {
         // scan it began when it was created ("hashing: context canceled").
         // Without another one the folder stays empty until the hourly rescan,
         // which is an hour of a backup that looks like it is not working.
+        rescanAfterRestart(folderId)
+        refreshState()
+    }
+
+    private fun rescanAfterRestart(folderId: String) {
         scope.launch {
             delay(FOLDER_RESTART_MILLIS)
             runCatching { client?.folderWithID(folderId)?.rescan() }
                 .onFailure { Log.w(TAG, "could not scan $folderId", it) }
         }
+    }
+
+    /** Not worth failing an added folder for: it can be named later. */
+    private fun labelNewFolder(running: Client, folderId: String, label: String) {
+        if (label.isBlank()) return
+        runCatching { running.folderWithID(folderId)?.setLabel(label.trim()) }
+            .onFailure { Log.w(TAG, "could not name $folderId", it) }
+    }
+
+    private val _renames = MutableStateFlow(0)
+
+    /** Counts folders renamed, for whoever keeps names it has to replace. */
+    val renames: StateFlow<Int> = _renames.asStateFlow()
+
+    /**
+     * Changes the name a folder is shown under on this device; blank goes back
+     * to its ID. The ID, the files and the other devices are not affected.
+     */
+    suspend fun setFolderLabel(folderId: String, label: String) = withContext(engineDispatcher) {
+        val running = client ?: error("engine is not running")
+        val folder = running.folderWithID(folderId) ?: error("no folder $folderId")
+        folder.setLabel(label.trim())
+        // Any configuration change restarts the folder and cancels its scan.
+        rescanAfterRestart(folderId)
+        _renames.value++
         refreshState()
     }
 
@@ -1054,6 +1091,9 @@ object SyncEngine {
             if (offeredBy.isEmpty()) return@mapNotNull null
             FolderOffer(
                 folderId = folderId,
+                label = runCatching { Core.pendingFolderLabel(running, folderId) }
+                    .onFailure { Log.w(TAG, "could not read the name of $folderId", it) }
+                    .getOrDefault(""),
                 offeredBy = offeredBy,
                 existsHere = running.folderWithID(folderId)?.exists() == true,
                 isEncrypted = runCatching { running.isPendingFolderOfferedReceiveEncrypted(folderId) }

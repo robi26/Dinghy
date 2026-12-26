@@ -27,6 +27,7 @@ import java.io.FileNotFoundException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.flow.mapNotNull
@@ -63,11 +64,11 @@ class DinghyDocumentsProvider : DocumentsProvider() {
     private fun announceRootChanges() {
         val resolver = context?.contentResolver ?: return
         CoroutineScope(SupervisorJob() + Dispatchers.Default).launch {
-            SyncEngine.state
-                .mapNotNull { state ->
+            combine(SyncEngine.state, SyncEngine.renames) { state, renames -> state to renames }
+                .mapNotNull { (state, renames) ->
                     when (state) {
-                        is EngineState.Running -> state.folders
-                        is EngineState.Stopped -> 0
+                        is EngineState.Running -> state.folders to renames
+                        is EngineState.Stopped -> 0 to renames
                         // Not on a failure: asking for the roots tries to
                         // start the engine, which would fail and end up here.
                         else -> null

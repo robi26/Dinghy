@@ -84,6 +84,16 @@ class OnDemandWritesTest {
         assertTrue(File(root(), ".stignore").exists())
     }
 
+    @Test
+    fun aFolderCanBeRenamedAndGoesBackToItsId() {
+        fun label() = runBlocking { SyncEngine.folders() }.first { it.id == folderId }.label
+
+        runBlocking { SyncEngine.setFolderLabel(folderId, "  Holiday photos ") }
+        assertEquals("Holiday photos", label())
+        runBlocking { SyncEngine.setFolderLabel(folderId, "") }
+        assertEquals(folderId, label())
+    }
+
     private fun root() = requireNotNull(runBlocking { SyncEngine.folderPath(folderId) })
 
     private fun document(path: String) =
