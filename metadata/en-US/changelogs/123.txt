@@ -1,0 +1,5 @@
+Fixes photo backup.
+
+* Dinghy no longer runs out of memory and crashes while another device fetches large photos, which kept new photos from being backed up
+* Very large images can be backed up too
+* A photo folder now says so when Dinghy cannot read the photo library, and tries again when you come back to the app
