@@ -44,8 +44,10 @@ Reading is not only for peers, and it is worth knowing before pointing this at
 a large library: Syncthing hashes a file to build its block list, which reads
 the whole photo through MediaStore. So the first scan reads the library once,
 end to end, and later scans read whatever is new or changed -- an unchanged
-photo is not read again, because its size and date still match the index. One
-photo is held in memory at a time.
+photo is not read again, because its size and date still match the index.
+Photos are read through a file descriptor, only the part that is needed at a
+time (`core/photofs.go`), so neither a large file nor a peer asking for many
+blocks at once has to fit in the app's heap.
 
 This is the Android half of the upstream project's photo folders
 (`external/sushitrain/Docs/photo-fs.md`): the Go side implements Syncthing's
@@ -65,7 +67,8 @@ The consequences of that are what the implementation is careful about:
   in the manifest -- without that declaration, `READ_MEDIA_IMAGES` reads as
   granted while MediaStore silently returns only the chosen photos.
 - **A library that cannot be read is an error, never an empty folder.** Empty
-  means "everything was deleted" to Syncthing.
+  means "everything was deleted" to Syncthing. The folder list, the folder's
+  settings and its browser say so when it happens.
 - **The reported size is the size of the bytes that will be sent**, measured
   from the same URI the data is read from. They differ: without
   `ACCESS_MEDIA_LOCATION` the system serves a copy with the GPS tags removed.
@@ -74,8 +77,7 @@ The consequences of that are what the implementation is careful about:
   are grouped per month because the Go side finds an entry by scanning its
   parent's children.
 
-Videos are not included: the filesystem interface hands a file over as one byte
-array, which is fine for a photo and not for a video.
+Videos are not included: the tree is built from the library's images only.
 
 ## Folder offers
 

@@ -121,6 +121,8 @@
     <string name="folder_photos_summary">Send-only. Photos are read from the library; a photo deleted here is deleted on your other devices too.</string>
     <string name="action_add_photo_folder_button">Add photo folder</string>
     <string name="photo_folder_denied">Dinghy needs access to all photos. Selecting individual photos is not enough: the folder would hold only those, and syncing it would remove the rest from your other devices. Allow all photos in Android\'s settings for Dinghy.</string>
+    <string name="photo_folder_error">New photos are not being backed up: Dinghy could not read the photo library. %1$s</string>
+    <string name="photo_folder_error_access">New photos are not being backed up: Dinghy is not allowed to read all photos. Allow all photos in Android\'s settings for Dinghy.</string>
     <string name="action_photo_settings">Open settings</string>
     <string name="full_sync_title">Download everything?</string>
     <string name="full_sync_body">Turning off on-demand downloads the whole folder to this device, now and as it changes. That is %1$s.</string>

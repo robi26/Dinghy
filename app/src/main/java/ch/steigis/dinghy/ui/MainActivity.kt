@@ -119,6 +119,11 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    override fun onStart() {
+        super.onStart()
+        SyncEngine.retryFailedPhotoFolders()
+    }
+
     companion object {
         /** A folder ID offered by a peer, to open the add-folder screen for. */
         const val EXTRA_OFFERED_FOLDER = "ch.steigis.dinghy.OFFERED_FOLDER"

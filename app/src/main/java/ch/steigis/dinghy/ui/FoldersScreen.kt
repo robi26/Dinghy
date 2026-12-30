@@ -110,7 +110,8 @@ fun FoldersScreen(
                     NavigationRow(
                         iconRes = R.drawable.ic_folder,
                         title = folder.label,
-                        subtitle = folder.summary(),
+                        subtitle = folder.photoError?.let { photoErrorText(it) } ?: folder.summary(),
+                        isError = folder.photoError != null,
                         onClick = { onOpenFolder(folder) },
                     )
                 }
@@ -151,6 +152,15 @@ private fun OfferRow(offer: FolderOffer, onAcceptOffer: (String) -> Unit) {
         trailing = { if (!offer.isEncrypted && !offer.existsHere) RowChevron() },
     )
 }
+
+/** What to tell the user about a photo folder that failed with [error]. */
+@Composable
+internal fun photoErrorText(error: String): String =
+    if (hasFullLibraryAccess(LocalContext.current)) {
+        stringResource(R.string.photo_folder_error, error)
+    } else {
+        stringResource(R.string.photo_folder_error_access)
+    }
 
 /** The one line under a folder's name: how it syncs, and how little it stores. */
 @Composable
@@ -587,6 +597,14 @@ fun FolderSettingsScreen(
                     },
                 )
             }
+        }
+
+        folder?.photoError?.let {
+            Text(
+                photoErrorText(it),
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.error,
+            )
         }
 
         // A directory of the user's own is worth naming: it is where the

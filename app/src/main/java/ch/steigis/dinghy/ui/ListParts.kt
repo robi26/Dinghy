@@ -44,6 +44,8 @@ internal fun NavigationRow(
     subtitle: String?,
     /** Null for a row that only informs: it then has no ripple either. */
     onClick: (() -> Unit)?,
+    /** The subtitle says what is wrong: shown as an error, and in full. */
+    isError: Boolean = false,
     trailing: @Composable () -> Unit = { RowChevron() },
 ) {
     Row(
@@ -71,8 +73,12 @@ internal fun NavigationRow(
                 Text(
                     subtitle,
                     style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    maxLines = 2,
+                    color = if (isError) {
+                        MaterialTheme.colorScheme.error
+                    } else {
+                        MaterialTheme.colorScheme.onSurfaceVariant
+                    },
+                    maxLines = if (isError) Int.MAX_VALUE else 2,
                     overflow = TextOverflow.Ellipsis,
                 )
             }

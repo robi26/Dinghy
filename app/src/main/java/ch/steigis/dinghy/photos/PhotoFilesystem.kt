@@ -13,6 +13,8 @@ import android.os.HandlerThread
 import android.os.SystemClock
 import android.provider.MediaStore
 import android.util.Log
+import ch.steigis.dinghy.binding.core.Core
+import ch.steigis.dinghy.binding.core.PhotoOpener
 import ch.steigis.dinghy.binding.sushitrain.CustomFileEntry
 import ch.steigis.dinghy.binding.sushitrain.CustomFilesystemType
 import ch.steigis.dinghy.settings.Settings
@@ -26,6 +28,9 @@ import java.util.concurrent.atomic.AtomicLong
 /** The filesystem type a photo folder is configured with. */
 const val PHOTO_FS_TYPE = "dinghy.photos.v1"
 
+/** The tree [PHOTO_FS_TYPE] is built on. Never in a folder's configuration. */
+const val PHOTO_TREE_FS_TYPE = "$PHOTO_FS_TYPE.tree"
+
 /**
  * The device's photo library, presented to Syncthing as a folder of files.
  *
@@ -36,7 +41,9 @@ const val PHOTO_FS_TYPE = "dinghy.photos.v1"
  * This is the Android counterpart of the upstream project's PhotoFS, and works
  * the same way -- see `external/sushitrain/Docs/photo-fs.md`. The Go side
  * implements Syncthing's filesystem interface on top of the small tree
- * interface below ([CustomFileEntry]), which this file supplies.
+ * interface below ([CustomFileEntry]), which this file supplies. Photos are not
+ * read through that interface, which wants a whole file as one array, but from
+ * a file descriptor: see [openFd] and `core/photofs.go`.
  *
  * Two properties are load-bearing and easy to break:
  *
@@ -45,14 +52,14 @@ const val PHOTO_FS_TYPE = "dinghy.photos.v1"
  *   backup. Anything that stops the library being read -- a revoked
  *   permission, a query that fails -- throws, which the engine reports as a
  *   folder error and which changes no index.
- * - **[CustomFileEntry.bytes] must agree with [CustomFileEntry.data].** The
+ * - **[CustomFileEntry.bytes] must agree with [openFd].** The
  *   size is what Syncthing writes into the index; the bytes are what the peer
  *   receives. Both come from the same URI for that reason. When that URI
  *   serves the original, MediaStore's recorded size is already the answer;
  *   when it serves a redacted copy the length has to be measured, because
  *   stripping the GPS tags makes the copy shorter than the file on disk.
  */
-class PhotoFilesystem(context: Context) : CustomFilesystemType {
+class PhotoFilesystem(context: Context) : CustomFilesystemType, PhotoOpener {
 
     private val appContext = context.applicationContext
 
@@ -112,6 +119,32 @@ class PhotoFilesystem(context: Context) : CustomFilesystemType {
             )
         }
         return root
+    }
+
+    /**
+     * Opens the photo at [path] for the engine, which reads the parts it needs
+     * and closes the descriptor.
+     */
+    override fun openFd(uri: String, path: String): Long {
+        var entry = root(uri)
+        path.split('/').filter { it.isNotEmpty() && it != "." }.forEach { name ->
+            entry = entry.child(name) ?: return Core.PhotoNotFound
+        }
+        return (entry as? PhotoEntry)?.openFd() ?: Core.PhotoNotAFile
+    }
+
+    private fun CustomFileEntry.child(name: String): CustomFileEntry? {
+        if (!isDir) return null
+        for (index in 0 until childCount()) {
+            // The library can be rebuilt, and shrink, between the two calls.
+            val child = try {
+                childAt(index)
+            } catch (_: IndexOutOfBoundsException) {
+                return null
+            }
+            if (child.name() == name) return child
+        }
+        return null
     }
 }
 
@@ -299,9 +332,13 @@ private class PhotoEntry(
         return (length?.takeIf { it >= 0 } ?: sizeHint).also { measured = it }
     }
 
-    override fun data(): ByteArray =
-        resolver.openInputStream(uri)?.use { it.readBytes() }
+    /** The caller owns the descriptor, and has to close it. */
+    fun openFd(): Long =
+        resolver.openFileDescriptor(uri, "r")?.detachFd()?.toLong()
             ?: throw FileNotFoundException("$entryName is no longer in the photo library")
+
+    // A photo can be larger than the heap, and peers ask for many at once.
+    override fun data(): ByteArray = throw IOException("$entryName is read through openFd")
 }
 
 /**
