@@ -14,6 +14,7 @@ import ch.steigis.dinghy.binding.sushitrain.ListOfStrings
 import ch.steigis.dinghy.binding.sushitrain.Peer
 import ch.steigis.dinghy.binding.sushitrain.Sushitrain
 import ch.steigis.dinghy.photos.PHOTO_FS_TYPE
+import ch.steigis.dinghy.photos.PHOTO_TREE_FS_TYPE
 import ch.steigis.dinghy.photos.PhotoFolderConfig
 import ch.steigis.dinghy.photos.PhotoFilesystem
 import ch.steigis.dinghy.service.SyncAllowed
@@ -384,6 +385,7 @@ object SyncEngine {
                 path = folder.path(),
                 isSelective = folder.selective(),
                 isPhotoFolder = isPhotoFolder,
+                photoError = if (isPhotoFolder) folder.errorMessage() else null,
                 // A photo folder's "path" is its layout settings, not a place.
                 isInAppStorage = isPhotoFolder ||
                     appFilesPath?.let { isSameOrInside(folder.path(), it) } ?: true,
@@ -393,6 +395,30 @@ object SyncEngine {
                 globalBytes = stats?.global?.bytes ?: 0,
                 localBytes = stats?.local?.bytes ?: 0,
             )
+        }
+    }
+
+    /** The error that stopped the folder's last scan, or null. */
+    private fun ch.steigis.dinghy.binding.sushitrain.Folder.errorMessage(): String? =
+        runCatching { state() }.exceptionOrNull()?.let { it.message ?: it.javaClass.simpleName }
+
+    /** Why the photo library cannot be read, if [folderId] is a photo folder. */
+    suspend fun photoFolderError(folderId: String): String? = withContext(engineDispatcher) {
+        val folder = client?.folderWithID(folderId) ?: return@withContext null
+        if (runCatching { folder.filesystemType() }.getOrNull() != PHOTO_FS_TYPE) return@withContext null
+        folder.errorMessage()
+    }
+
+    /**
+     * Scans the photo folders that failed again, for when the user comes back
+     * from allowing access: the next scan would otherwise be up to an hour off.
+     */
+    fun retryFailedPhotoFolders() {
+        scope.launch {
+            val running = client ?: return@launch
+            running.folders().toList().forEach { id ->
+                if (photoFolderError(id) != null) running.folderWithID(id)?.rescan()
+            }
         }
     }
 
@@ -588,7 +614,8 @@ object SyncEngine {
         if (photoFilesystem != null) return
         val filesystem = PhotoFilesystem(context)
         filesystem.onLibraryChanged = ::onPhotoLibraryChanged
-        Sushitrain.registerCustomFilesystemType(PHOTO_FS_TYPE, filesystem)
+        Sushitrain.registerCustomFilesystemType(PHOTO_TREE_FS_TYPE, filesystem)
+        Core.registerPhotoFilesystem(PHOTO_FS_TYPE, PHOTO_TREE_FS_TYPE, filesystem)
         photoFilesystem = filesystem
         Log.i(TAG, "registered the photo filesystem as $PHOTO_FS_TYPE")
     }

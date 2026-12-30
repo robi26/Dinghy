@@ -77,7 +77,16 @@ fun BrowserScreen(
     var photoFolder by remember(folderId) { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
 
-    LaunchedEffect(folderId) { photoFolder = SyncEngine.isPhotoFolder(folderId) }
+    // Without this the browser just shows the photos as they last were.
+    var photoError by remember(folderId) { mutableStateOf<String?>(null) }
+
+    LaunchedEffect(folderId) {
+        photoFolder = SyncEngine.isPhotoFolder(folderId)
+        while (photoFolder) {
+            photoError = SyncEngine.photoFolderError(folderId)
+            delay(PEER_REFRESH_MILLIS)
+        }
+    }
 
     sheetFor?.let { selected ->
         FileSheet(
@@ -129,74 +138,84 @@ fun BrowserScreen(
         childCounts = counts
     }
 
-    when {
-        error != null -> Text(
-            error!!,
-            modifier = Modifier.padding(16.dp),
-            color = MaterialTheme.colorScheme.error,
-        )
+    Column(modifier = Modifier.fillMaxSize()) {
+        photoError?.let {
+            Text(
+                photoErrorText(it),
+                modifier = Modifier.padding(16.dp),
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.error,
+            )
+        }
+        when {
+            error != null -> Text(
+                error!!,
+                modifier = Modifier.padding(16.dp),
+                color = MaterialTheme.colorScheme.error,
+            )
 
-        current == null -> Row(
-            modifier = Modifier.fillMaxWidth().padding(24.dp),
-            horizontalArrangement = Arrangement.Center,
-        ) { CircularProgressIndicator() }
+            current == null -> Row(
+                modifier = Modifier.fillMaxWidth().padding(24.dp),
+                horizontalArrangement = Arrangement.Center,
+            ) { CircularProgressIndicator() }
 
-        current.isEmpty() -> Text(
-            "Nothing here yet. If this folder was just added, the index is still arriving.",
-            modifier = Modifier.padding(16.dp),
-            style = MaterialTheme.typography.bodyMedium,
-        )
+            current.isEmpty() -> Text(
+                "Nothing here yet. If this folder was just added, the index is still arriving.",
+                modifier = Modifier.padding(16.dp),
+                style = MaterialTheme.typography.bodyMedium,
+            )
 
-        else -> {
-            // Tapping and pinning mean the same thing in both layouts, so they
-            // are defined once here rather than duplicated into each.
-            val open: (EntryInfo) -> Unit = { entry ->
-                if (entry.isDirectory) {
-                    onOpenDirectory(entry.path.trimEnd('/') + "/")
-                } else {
-                    sheetFor = entry
-                }
-            }
-            val toggle: (EntryInfo, Boolean) -> Unit = { entry, selected ->
-                scope.launch {
-                    runCatching { SyncEngine.setSelected(folderId, entry.path, selected) }
-                        .onFailure { error = it.message }
-                    reloadToken++
-                }
-            }
-
-            if (grid) {
-                LazyVerticalGrid(
-                    // Adaptive rather than a fixed column count: the same code
-                    // then fills a phone, a foldable and a tablet sensibly.
-                    columns = GridCells.Adaptive(minSize = 108.dp),
-                    modifier = Modifier.fillMaxSize(),
-                    contentPadding = PaddingValues(12.dp),
-                    horizontalArrangement = Arrangement.spacedBy(12.dp),
-                    verticalArrangement = Arrangement.spacedBy(12.dp),
-                ) {
-                    items(current, key = { it.path }) { entry ->
-                        EntryTile(
-                            folderId = folderId,
-                            entry = entry,
-                            photoFolder = photoFolder,
-                            childCount = childCounts[entry.path],
-                            onOpen = { open(entry) },
-                            onToggle = { selected -> toggle(entry, selected) },
-                        )
+            else -> {
+                // Tapping and pinning mean the same thing in both layouts, so they
+                // are defined once here rather than duplicated into each.
+                val open: (EntryInfo) -> Unit = { entry ->
+                    if (entry.isDirectory) {
+                        onOpenDirectory(entry.path.trimEnd('/') + "/")
+                    } else {
+                        sheetFor = entry
                     }
                 }
-            } else {
-                LazyColumn(modifier = Modifier.fillMaxSize()) {
-                    items(current, key = { it.path }) { entry ->
-                        EntryRow(
-                            entry = entry,
-                            photoFolder = photoFolder,
-                            childCount = childCounts[entry.path],
-                            onOpen = { open(entry) },
-                            onToggle = { selected -> toggle(entry, selected) },
-                        )
-                        HorizontalDivider()
+                val toggle: (EntryInfo, Boolean) -> Unit = { entry, selected ->
+                    scope.launch {
+                        runCatching { SyncEngine.setSelected(folderId, entry.path, selected) }
+                            .onFailure { error = it.message }
+                        reloadToken++
+                    }
+                }
+
+                if (grid) {
+                    LazyVerticalGrid(
+                        // Adaptive rather than a fixed column count: the same code
+                        // then fills a phone, a foldable and a tablet sensibly.
+                        columns = GridCells.Adaptive(minSize = 108.dp),
+                        modifier = Modifier.fillMaxSize(),
+                        contentPadding = PaddingValues(12.dp),
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        items(current, key = { it.path }) { entry ->
+                            EntryTile(
+                                folderId = folderId,
+                                entry = entry,
+                                photoFolder = photoFolder,
+                                childCount = childCounts[entry.path],
+                                onOpen = { open(entry) },
+                                onToggle = { selected -> toggle(entry, selected) },
+                            )
+                        }
+                    }
+                } else {
+                    LazyColumn(modifier = Modifier.fillMaxSize()) {
+                        items(current, key = { it.path }) { entry ->
+                            EntryRow(
+                                entry = entry,
+                                photoFolder = photoFolder,
+                                childCount = childCounts[entry.path],
+                                onOpen = { open(entry) },
+                                onToggle = { selected -> toggle(entry, selected) },
+                            )
+                            HorizontalDivider()
+                        }
                     }
                 }
             }

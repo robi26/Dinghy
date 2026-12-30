@@ -12,6 +12,8 @@ data class FolderInfo(
      * no path that anything else can write to.
      */
     val isPhotoFolder: Boolean = false,
+    /** Why the photo library cannot be read; null if it can, or for other folders. */
+    val photoError: String? = null,
     /**
      * The folder lives in Dinghy's own storage rather than in a directory the
      * user chose. Only such a folder's files are Dinghy's to delete.
